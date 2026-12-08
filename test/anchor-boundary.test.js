@@ -704,3 +704,52 @@ test("逐帧滚动的 7 帧：标题栏在 7 个位置各出现一次，只留�
   assert.equal(texts(result).filter(text => text === "聊天标题栏文字").length, 1);
   assert.deepEqual(texts(result).filter(text => DOC.includes(text)), DOC);
 });
+
+// ---------------------------------------------------------------------------
+// 合并前小补 1：界面字去重收紧。只看「纵坐标和文字相同、出现在两个以上滚动位置」会把
+// 滚动后恰好落在同一屏幕高度的几条相同短消息（「好的」）合并掉，连左右不同发言人的也一样。
+// 界面字的特征是每个滚动位置都在、横坐标也不变：加上这两个条件。
+// ---------------------------------------------------------------------------
+
+/**
+ * 三帧，每帧滚 560px。三条不同的「好的」各只被拍到一次，且都落在屏幕 y=600：
+ * 第一、三条在左（对方），第二条在右（我）。正文行距不等，帧间有足够的长句定位。
+ */
+function sameHeightShortReplies(replyXs = [40, 560, 40]) {
+  const step = 560;
+  const replyY = 600;
+  const gaps = [70, 90, 110, 80, 100];
+  const body = [];
+  for (let index = 0, gy = 100; gy < 2 * step + 1150; gy += gaps[index % gaps.length], index++) {
+    const nearReply = [0, 1, 2].some(frame => Math.abs(gy - (replyY + frame * step)) < 45);
+    if (!nearReply) body.push({ text: `第${String(index).padStart(2, "0")}条正文内容写得足够长`, gy });
+  }
+  const replies = replyXs.map((x, frame) => ({ text: "好的", gy: replyY + frame * step, x }));
+  const screen = top => [
+    line("聊天标题栏文字", 20),
+    line("12:30", 2, 40, 60, 16),
+    ...body.filter(item => item.gy - top >= 80 && item.gy - top < 1150)
+      .map(item => line(item.text, item.gy - top)),
+    ...replies.filter(item => item.gy - top >= 80 && item.gy - top < 1150)
+      .map(item => line(item.text, item.gy - top, item.x, 60)),
+  ];
+  return { frames: framesOf(...[0, step, 2 * step].map(screen)), body: body.map(item => item.text) };
+}
+
+test("三帧里三条相同的短消息落在同一屏幕高度、一左一右不同发言人：三条都保留，界面字照常只留一份", () => {
+  const { frames, body } = sameHeightShortReplies();
+  // 前提：每条「好的」只被拍到一次，且三帧里都在 y=600。
+  for (const frame of frames) {
+    assert.deepEqual(frame.lines.filter(item => item.text === "好的").map(item => item.y), [600]);
+  }
+  const result = analyzeAnchorFrames(frames);
+  const out = texts(result);
+
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.equal(out.filter(text => text === "好的").length, 3);
+  assert.deepEqual(out.filter(text => body.includes(text)), body);
+  // 真正的界面字每个滚动位置都在、横坐标不变，照常只留一份。
+  assert.equal(out.filter(text => text === "聊天标题栏文字").length, 1);
+  assert.equal(out.filter(text => text === "12:30").length, 1);
+  assert.equal(result.collapsedInterfaceLines, 4);
+});

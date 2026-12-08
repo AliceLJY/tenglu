@@ -817,20 +817,25 @@ function dedupePlacedLines(lines, shifts, options = {}) {
 /**
  * 帧数不足、固定界面不删的时候（第三轮 4）：标题栏、状态栏、输入框这类字在每个滚动位置都出现一次，
  * 停在几个位置就重复几行（6 个位置各停 4 帧，重复十几行；main 上按固定界面删掉是 0 行）。
- * 一行算界面字要同时满足：落在疑似固定带上；同样的文字在屏幕上的纵坐标相同（差不超过几个像素）；
- * 在至少两个不同的滚动位置出现。这样的行只留最上面一份，其余行为不变。
+ * 一行算界面字要同时满足：落在疑似固定带上；同样的文字在屏幕上的纵、横坐标都相同（差不超过几个像素）；
+ * 出现的滚动位置数不少于「画面不同的帧数 × fixedRatio」（至少两个）。这样的行只留最上面一份，其余行为不变。
+ * 后两个条件是为了不误删正文：滚动后恰好落在同一屏幕高度的几条相同短消息（「好的」），
+ * 发言人不同时横坐标不同，而且不会每个滚动位置都在；界面字两样都满足。
  * 聊天里真的重复发的同一句话，在同一帧里纵坐标不同，滚动后屏幕纵坐标也跟着变，不会被合并。
  */
-function collapseRepeatedInterfaceLines(lines, candidateFixedBands) {
+function collapseRepeatedInterfaceLines(lines, candidateFixedBands, movingFrameCount = 2) {
+  const minPositions = Math.max(2, Math.ceil(ANCHOR_CONFIG.fixedRatio * movingFrameCount));
   const groups = [];
   for (const line of lines) {
     if (!candidateFixedBands.has(bandForY(line.y))) continue;
     const key = normalizeText(line.text);
     const group = groups.find(item =>
-      item.key === key && Math.abs(item.y - line.y) <= STILL_POSITION_TOLERANCE
+      item.key === key &&
+      Math.abs(item.y - line.y) <= STILL_POSITION_TOLERANCE &&
+      Math.abs(item.x - line.x) <= STILL_POSITION_TOLERANCE
     );
     if (group) group.lines.push(line);
-    else groups.push({ key, y: line.y, lines: [line] });
+    else groups.push({ key, x: line.x, y: line.y, lines: [line] });
   }
   const drop = new Set();
   for (const group of groups) {
@@ -838,7 +843,7 @@ function collapseRepeatedInterfaceLines(lines, candidateFixedBands) {
     for (const line of group.lines) {
       if (!positions.some(gy => Math.abs(gy - line.gy) <= STILL_POSITION_TOLERANCE)) positions.push(line.gy);
     }
-    if (positions.length < 2) continue;
+    if (positions.length < minPositions) continue;
     const ordered = [...group.lines].sort((a, b) => a.gy - b.gy || a.frameIndex - b.frameIndex);
     for (const line of ordered.slice(1)) drop.add(line);
   }
@@ -874,7 +879,7 @@ function analyzeAnchorFrames(frames, options = {}) {
     line => !isFixed(line) && normalizeText(line.text),
   );
   const interface_ = tooFewFrames
-    ? collapseRepeatedInterfaceLines(content, candidateFixedBands)
+    ? collapseRepeatedInterfaceLines(content, candidateFixedBands, movingFrames.length)
     : { lines: content, collapsed: 0 };
   const deduped = dedupePlacedLineGroups(interface_.lines, placedResult.shifts);
   const anchorWarnings = checkAnchors(placedResult.shifts);
