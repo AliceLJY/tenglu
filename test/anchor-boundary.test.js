@@ -407,6 +407,33 @@ test("跨过空帧的互算不可信时，短消息放在跳过处并写明位�
   assert.match(result.anchorWarnings[0].reasons.join(""), /这 1 行位置是估的/);
 });
 
+test("帧数不足 8 帧时，跳过帧里落在疑似固定带上的短消息也照常留住（第三轮 3）", () => {
+  // 三帧都有标题栏（y=20），所以 y≈20 那条横带是疑似固定带；帧数不足 8 帧，固定界面本来就不删。
+  const title = line("聊天标题栏文字", 20);
+  const result = analyzeAnchorFrames(framesOf(
+    [title, ...screenAt(0)],
+    [title, short("嗯嗯", 25)],
+    [title, ...screenAt(800)],
+  ));
+
+  assert.ok(result.layoutWarnings.length > 0);
+  assert.ok(texts(result).includes("嗯嗯"), JSON.stringify(texts(result)));
+});
+
+test("帧数够 8 帧时，跳过帧里落在固定带上的字照常当固定界面删掉", () => {
+  const title = line("聊天标题栏文字", 20);
+  const frames = [0, 100, 200, 300].map(top => [title, ...screenAt(top)]);
+  const result = analyzeAnchorFrames(framesOf(
+    ...frames,
+    [title, short("嗯嗯", 25)],
+    ...[500, 600, 700].map(top => [title, ...screenAt(top)]),
+  ));
+
+  assert.deepEqual(result.layoutWarnings, []);
+  assert.ok(!texts(result).includes("嗯嗯"));
+  assert.ok(!texts(result).includes("聊天标题栏文字"));
+});
+
 test("跳过帧里的短消息和前后帧已有的同一条消息重合时只出现一次", () => {
   // 「好的」在全局 900：第一帧局部 900、最后一帧局部 100 都看得到，中间那帧只识别出它。
   const result = analyzeAnchorFrames(framesOf(

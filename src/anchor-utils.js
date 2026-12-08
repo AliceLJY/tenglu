@@ -494,13 +494,16 @@ function placeFrames(frames, fixedBands, options = {}) {
   // 跳过的帧里自己带的短文字照样放进长图：前后互算可信时按位移比例（一帧就是中点）插值，
   // 不可信或在开头、末尾、全部跳过时放在跳过处，并记 estimatedLines 供告警写明「位置是估的」。
   const shifts = Array(Math.max(frames.length - 1, 0)).fill(null);
+  // 定位只用疑似固定带之外的行；跳过帧里的短文字只在「真的会删」的固定带上才不放：
+  // 帧数不足 8 帧时固定界面本来就不删，落在疑似固定带上的短消息也照常留住（第三轮 3）。
+  const dropBands = options.dropBands ?? fixedBands;
   const anchorable = frames.map(frame => hasAnchorableContent(frame, fixedBands));
   const first = anchorable.indexOf(true);
   if (first < 0) {
     const placed = [];
     let estimatedLines = 0;
     for (const frame of frames) {
-      estimatedLines += placeEstimatedLines(placed, frame, 0, fixedBands);
+      estimatedLines += placeEstimatedLines(placed, frame, 0, dropBands);
     }
     for (let index = 1; index < frames.length; index++) {
       shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "all" });
@@ -515,7 +518,7 @@ function placeFrames(frames, fixedBands, options = {}) {
   const placed = frames[first].lines.map(line => ({ ...line, gy: line.y }));
   let leadingLines = 0;
   for (let index = 0; index < first; index++) {
-    leadingLines += placeEstimatedLines(placed, frames[index], 0, fixedBands);
+    leadingLines += placeEstimatedLines(placed, frames[index], 0, dropBands);
   }
   for (let index = 1; index <= first; index++) {
     shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "leading" });
@@ -548,7 +551,7 @@ function placeFrames(frames, fixedBands, options = {}) {
         ? Math.round(estimate.shift * (skipped - reference) / (index - reference))
         : 0;
       skippedLines += placeEstimatedLines(
-        placed, frames[skipped], cumulativeShift + step, fixedBands,
+        placed, frames[skipped], cumulativeShift + step, dropBands,
       );
     }
     cumulativeShift += estimate.shift;
@@ -576,7 +579,7 @@ function placeFrames(frames, fixedBands, options = {}) {
     shifts[index - 1] = skippedShiftEntry(frames, index, cumulativeShift, {
       edge: "trailing",
     });
-    trailingLines += placeEstimatedLines(placed, frames[index], cumulativeShift, fixedBands);
+    trailingLines += placeEstimatedLines(placed, frames[index], cumulativeShift, dropBands);
   }
   if (reference + 1 < frames.length) shifts[reference].estimatedLines = trailingLines;
   return { cumulativeShift, placed, shifts, skippedFrameCount };
@@ -834,7 +837,7 @@ function analyzeAnchorFrames(frames, options = {}) {
         "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。",
       ]
     : [];
-  const placedResult = placeFrames(frames, candidateFixedBands, { ...options, stillFrames: still });
+  const placedResult = placeFrames(frames, candidateFixedBands, { ...options, stillFrames: still, dropBands: fixedBands });
   const isFixed = line => fixedBands.has(bandForY(line.y));
   const content = placedResult.placed.filter(
     line => !isFixed(line) && normalizeText(line.text),
