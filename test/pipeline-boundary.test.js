@@ -467,6 +467,28 @@ function expectedVisibleLines(durationMs) {
     .filter((_, index) => 100 + index * LINE_GAP >= 80);
 }
 
+test("锚点路径：不足 8 帧且没有其他告警时 status 是 ok，帧数提示仍在 warnings 里", async () => {
+  const withTitle = time => {
+    const screen = textScreen(time);
+    screen.blocks[0].lines.unshift({
+      text: "固定标题栏文字",
+      frame: { left: 40, top: 20, width: 300, height: 30 },
+    });
+    return screen;
+  };
+  installAnchorVideo(resetFakes(), withTitle);
+
+  const result = await anchorPipeline.processAnchorRecording(
+    { uri: "file:///v.mp4", duration: 3000 },
+    "generic",
+  );
+
+  assert.ok(result.stats.frameCount < 8);
+  assert.equal(result.status, "ok");
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /少于 8 帧/);
+});
+
 test("锚点路径：录屏不足 2 个选中帧时直接报错，不抽帧不 OCR，但仍调用原生清理", async () => {
   const fakes = resetFakes();
   installAnchorVideo(fakes);
