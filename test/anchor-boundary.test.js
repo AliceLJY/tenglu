@@ -317,7 +317,10 @@ test("跨过空帧的互算测不出共同文本时，仍报无重叠，并带�
 
 // ---------------------------------------------------------------------------
 // 疑似 bug B：两帧零重叠，但行是「同模板只差一个字」时，模糊锚点独立救援出一个假位移，
-// 没有任何告警，第二帧的行被当成同一位置的重影去重掉（拼丢，静默）
+// 第二帧的行被当成同一位置的重影去重掉（拼丢）。
+// 不修：触发面很窄（CC 按评论区形状随机跑 2 万次 0 次），而收紧救援门禁会让真实重叠
+// 但 OCR 有错字的帧对失去定位。改为：走了救援路径并按它删了行时，告警一次。
+// 下面的 todo 保留，记录「理想上六行都该保留」。
 // ---------------------------------------------------------------------------
 
 function templatedZeroOverlapFrames() {
@@ -337,15 +340,15 @@ function templatedZeroOverlapFrames() {
 
 test(
   "零重叠的两帧即使文本很像，也应告警且六行全部保留",
-  { todo: "疑似 bug B：fuzzy-only 救援在零重叠时接受了模板化文本的假锚点" },
+  { todo: "疑似 bug B（有意不修，只告警）：fuzzy-only 救援在零重叠时接受了模板化文本的假锚点" },
   () => {
     const result = analyzeAnchorFrames(templatedZeroOverlapFrames());
-    assert.ok(result.anchorWarnings.length > 0);
+    assert.ok(result.dedupeWarnings.length > 0);
     assert.equal(result.uniqueLines.length, 6);
   },
 );
 
-test("钉住疑似 bug B：模糊救援给出 -30 的假位移、零告警，第二帧三行被去重吞掉", () => {
+test("现状记录（疑似 bug B，不修）：模糊救援给出 -30 的假位移，第二帧三行被去重吞掉，但会告警", () => {
   const result = analyzeAnchorFrames(templatedZeroOverlapFrames());
   const [shift] = result.shifts;
 
@@ -354,12 +357,21 @@ test("钉住疑似 bug B：模糊救援给出 -30 的假位移、零告警，第
   assert.equal(shift.fuzzyAccepted, 3);
   assert.equal(shift.shift, -30);
   assert.deepEqual(result.anchorWarnings, []);
+  assert.equal(result.dedupeWarnings.length, 1);
+  assert.match(result.dedupeWarnings[0], /^f0→f1: /);
+  assert.match(result.dedupeWarnings[0], /模糊锚点/);
+  assert.match(result.dedupeWarnings[0], /去掉了 3 行/);
   assert.equal(result.dedupeStats.candidateGroups, 3);
   assert.deepEqual(texts(result), [
     "用户甲回复了你的评论一",
     "用户乙回复了你的评论二",
     "用户丙回复了你的评论三",
   ]);
+});
+
+test("正常重叠（精确锚点够用）时去重不触发救援告警", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), screenAt(400), screenAt(800)));
+  assert.deepEqual(result.dedupeWarnings, []);
 });
 
 // ---------------------------------------------------------------------------

@@ -587,6 +587,8 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
   }
   const sorted = [...lines].sort((a, b) => a.gy - b.gy || a.x - b.x);
   const groups = [];
+  // 位置只靠模糊锚点救援得来的那几对：按这个位置去掉的行逐对计数，供告警用（bug B）。
+  const rescueRemovals = new Map();
   for (const line of sorted) {
     if (!normalizeText(line.text)) continue;
     let merged = false;
@@ -597,6 +599,13 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
       if (previous.frameIndex === line.frameIndex ||
           !hasReliableShiftPath(previous, line, shifts)) continue;
       if (boxContainment(previous, line) < ANCHOR_CONFIG.sameBoxOverlap) continue;
+      const low = Math.min(previous.frameIndex, line.frameIndex);
+      const high = Math.max(previous.frameIndex, line.frameIndex);
+      for (let pathIndex = low; pathIndex < high; pathIndex++) {
+        if (shifts[pathIndex]?.fuzzyRescue) {
+          rescueRemovals.set(pathIndex, (rescueRemovals.get(pathIndex) ?? 0) + 1);
+        }
+      }
       group.observations.push(line);
       if (charLength(line.text) > charLength(previous.text)) {
         group.longerSelected = line;
@@ -655,6 +664,9 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
       ).length,
       variantSimilarityThreshold,
     },
+    rescueRemovals: [...rescueRemovals.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, removed]) => ({ index, removed })),
     details: selections.filter(selection =>
       selection.kind === "strict-majority" ||
       selection.kind === "unrelated-majority-rejected"
@@ -697,6 +709,15 @@ function analyzeAnchorFrames(frames, options = {}) {
   );
   const deduped = dedupePlacedLineGroups(content, placedResult.shifts);
   const anchorWarnings = checkAnchors(placedResult.shifts);
+  // bug B 只告警不改逻辑：零重叠、模板相似的两帧可能被模糊救援定成假位移，
+  // 去重随之把对面帧的行当重影删掉。随机评论区形状 2 万次未触发，所以不改去重，
+  // 只在确实走了救援路径、又按它删了行时说一声。
+  const dedupeWarnings = deduped.rescueRemovals.map(({ index, removed }) => {
+    const shift = placedResult.shifts[index];
+    return `${shift.bridgeFrom ?? shift.from}→${shift.to}: ` +
+      `这一对没有足够的完全相同文本，只靠相似文本（模糊锚点）定位，按这个位置去掉了 ${removed} 行重复；` +
+      "如果两帧其实没有重叠（比如格式相同、只差一两个字的评论或通知），这些行可能被误删。";
+  });
   return {
     ...placedResult,
     fixedBands,
@@ -707,6 +728,7 @@ function analyzeAnchorFrames(frames, options = {}) {
     dedupeStats: deduped.stats,
     dedupeDetails: deduped.details,
     anchorWarnings,
+    dedupeWarnings,
     anchorPassedCount: countPassedAnchorPairs(placedResult.shifts, anchorWarnings),
   };
 }

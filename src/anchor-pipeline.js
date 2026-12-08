@@ -300,6 +300,7 @@ export async function processAnchorRecording(
     const allWarnings = [
       ...analysis.layoutWarnings,
       ...anchorWarnings,
+      ...analysis.dedupeWarnings,
       ...rendered.speakerWarnings,
       ...cleanupWarnings,
     ];
