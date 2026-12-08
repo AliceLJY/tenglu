@@ -1,0 +1,230 @@
+// 像素拼接路径（stitch，iOS 默认、安卓回退）的边界测试。
+// 输入是手搓的灰度「长文档」按不同起点截出的窗口，不依赖真实录屏。
+// 可视区高 400px 时，模板搜索能测到的最大前进量是 400 - OFF(60) - BAND(300) = 40px；
+// 真机可视区约 1368px，对应约 1008px。下面的数字都按这个比例缩小。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  dedupeLines,
+  estimateShift,
+  pickKeyframes,
+  stitch,
+  toGray,
+} = require("../src/stitcher");
+
+const WIDTH = 32;
+const VIEW = 400;
+
+/** 一份足够长、处处不同的灰度「文档」，用来截出各帧。 */
+function documentGray(height) {
+  const gray = new Uint8Array(WIDTH * height);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const value = 128
+        + 52 * Math.sin(y * 0.113 + x * 0.037)
+        + 39 * Math.sin(y * 0.041 - x * 0.083)
+        + 24 * Math.sin((x + y) * 0.071);
+      gray[y * WIDTH + x] = Math.max(0, Math.min(255, Math.round(value)));
+    }
+  }
+  return gray;
+}
+
+const DOC = documentGray(3000);
+
+/** 文档从全局第 top 行开始的一屏，转成 RGBA。 */
+function screenAt(top, height = VIEW) {
+  const rgba = new Uint8Array(WIDTH * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < WIDTH; x++) {
+      const value = DOC[(top + y) * WIDTH + x];
+      const p = (y * WIDTH + x) * 4;
+      rgba[p] = value;
+      rgba[p + 1] = value;
+      rgba[p + 2] = value;
+      rgba[p + 3] = 255;
+    }
+  }
+  return rgba;
+}
+
+function stitchTops(tops, height = VIEW) {
+  const frames = tops.map(top => screenAt(top, height));
+  return stitch(frames, frames.map((_, index) => index), WIDTH, height);
+}
+
+test("搜索范围内的最大前进量（视口 - 360）仍按像素精确定位", () => {
+  const result = stitchTops([0, 40]);
+
+  assert.deepEqual(result.offsets, [0, 40]);
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(result.warnings, []);
+});
+
+test("长图像素与原文档逐行一致：正常前进时既不丢行也不重影", () => {
+  const result = stitchTops([0, 30, 60, 95]);
+
+  assert.deepEqual(result.offsets, [0, 30, 60, 95]);
+  assert.equal(result.height, 95 + VIEW);
+  assert.deepEqual(result.canvas, screenAt(0, 95 + VIEW));
+});
+
+test("完全重叠（停住没滚）的帧被跳过，下一帧仍以上一个已贴帧为参照", () => {
+  const result = stitchTops([0, 0, 0, 25]);
+
+  assert.deepEqual(result.offsets, [0, 25]);
+  assert.equal(result.skipped, 2);
+  assert.deepEqual(result.canvas, screenAt(0, 25 + VIEW));
+});
+
+test("往回滚的帧不贴（不同位置覆盖），之后的帧照常接上", () => {
+  const result = stitchTops([0, 35, 10, 70]);
+
+  assert.deepEqual(result.offsets, [0, 35, 70]);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.warnings, []);
+  assert.deepEqual(result.canvas, screenAt(0, 70 + VIEW));
+});
+
+test("中间夹一帧全白（加载中 / 空帧）：两次按 0.95 屏保守推进并逐次告警，后面的内容不丢", () => {
+  const blank = new Uint8Array(WIDTH * VIEW * 4).fill(255);
+  const frames = [screenAt(0), blank, screenAt(20)];
+  const result = stitch(frames, [0, 1, 2], WIDTH, VIEW);
+
+  assert.deepEqual(result.offsets, [0, 380, 760]);
+  assert.equal(result.warnings.length, 2);
+  assert.match(result.warnings[0], /关键帧 1 .*疑似页面跳转/);
+  assert.match(result.warnings[1], /关键帧 2 .*疑似页面跳转/);
+  // 「宁可多不可少」：第三帧完整保留在长图末尾（与第一帧重叠的 380 行会重复出现，交给去重）。
+  assert.deepEqual(result.canvas.subarray(760 * WIDTH * 4), frames[2]);
+});
+
+test("只有一帧关键帧时原样输出，不报错也不告警", () => {
+  const frame = screenAt(0);
+  const result = stitch([frame], [0], WIDTH, VIEW);
+
+  assert.deepEqual(result.offsets, [0]);
+  assert.equal(result.height, VIEW);
+  assert.deepEqual(result.canvas, frame);
+});
+
+test("pickKeyframes：空位移、全零位移、单步超过一屏三种边界", () => {
+  assert.deepEqual(pickKeyframes([], 100), { keep: [0], dropped: 0, tooFar: 0 });
+
+  // 一直没滚：只留首尾两帧，不会因为没位移而一帧不选。
+  const still = Array.from({ length: 5 }, () => ({ dy: 0, conf: 1 }));
+  assert.deepEqual(pickKeyframes(still, 100), { keep: [0, 5], dropped: 0, tooFar: 0 });
+
+  // 每一步都超过一屏：每个关键帧之间都没有重叠，必须如实计数。
+  const fling = [{ dy: 150, conf: 1 }, { dy: 150, conf: 1 }];
+  assert.deepEqual(pickKeyframes(fling, 100), { keep: [0, 1, 2], dropped: 0, tooFar: 2 });
+});
+
+test("pickKeyframes 不看 conf：低置信的位移和高置信的一样计入累积位移", () => {
+  const confident = pickKeyframes([{ dy: 50, conf: 1 }, { dy: 50, conf: 1 }], 100);
+  const garbage = pickKeyframes([{ dy: 50, conf: 0.1 }, { dy: 50, conf: 0.1 }], 100);
+
+  assert.deepEqual(garbage, confident);
+});
+
+test("pickKeyframes：只有回弹的录屏只保留第一帧", () => {
+  assert.deepEqual(
+    pickKeyframes([{ dy: -5, conf: 1 }, { dy: -3, conf: 1 }], 100),
+    { keep: [0], dropped: 2, tooFar: 0 },
+  );
+});
+
+test("输出去重：连续三条「好的」（短行）全部保留", () => {
+  assert.deepEqual(dedupeLines(["好的", "好的", "好的"]), ["好的", "好的", "好的"]);
+});
+
+test("输出去重：连续三条一模一样的长消息只留一条（设计取舍：重影与真重复分不开）", () => {
+  const same = "收到，我马上去处理这件事";
+  assert.deepEqual(dedupeLines([same, same, same, "好"]), [same, "好"]);
+});
+
+test("输出去重：只比较 trim 后的文本，前后空白不同仍算重复", () => {
+  assert.deepEqual(
+    dedupeLines(["  这是一条足够长的重复内容", "这是一条足够长的重复内容  "]),
+    ["  这是一条足够长的重复内容"],
+  );
+});
+
+test("输出去重：超出窗口（40 行）的长句重复保留", () => {
+  const long = "这是一条足够长的重复内容";
+  const filler = Array.from({ length: 40 }, (_, index) => `填充${index}`);
+  assert.deepEqual(dedupeLines([long, ...filler, long]), [long, ...filler, long]);
+  assert.deepEqual(dedupeLines([long, ...filler.slice(1), long]), [long, ...filler.slice(1)]);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug E：去重按 UTF-16 码元数长度，emoji / 扩展区汉字（代理对）按 2 计，
+// 4 个 emoji 的短消息被当成长行去掉（拼丢）
+// ---------------------------------------------------------------------------
+
+test(
+  "四个字符的短消息无论是汉字还是 emoji 都应按短行保留",
+  { todo: "疑似 bug E：dedupeLines 用 t.length 计长度，代理对算 2" },
+  () => {
+    assert.deepEqual(dedupeLines(["😂😂😂😂", "😂😂😂😂"]), ["😂😂😂😂", "😂😂😂😂"]);
+  },
+);
+
+test("钉住疑似 bug E：4 个汉字的重复保留，4 个 emoji 的重复被删掉一条", () => {
+  assert.deepEqual(dedupeLines(["哈哈哈哈", "哈哈哈哈"]), ["哈哈哈哈", "哈哈哈哈"]);
+  assert.equal(Array.from("😂😂😂😂").length, 4);
+  assert.equal("😂😂😂😂".length, 8);
+  assert.deepEqual(dedupeLines(["😂😂😂😂", "😂😂😂😂"]), ["😂😂😂😂"]);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug F：两关键帧之间的前进量超过模板搜索范围（视口 - 360）时，
+// estimateShift 返回一个置信度仍 ≥0.5 的垃圾位移，stitch 不告警：
+//   - 真实前进 100（还有 300 行重叠）→ 垃圾值为负，被当回弹跳过（拼丢）
+//   - 真实前进 800（零重叠）→ 垃圾值 21，被当正常滚动贴上（拼丢 + 错位）
+// ---------------------------------------------------------------------------
+
+test(
+  "前进量超出搜索范围时，stitch 应告警或走保守推进，不能静默跳过或错贴",
+  { todo: "疑似 bug F：conf 0.5 门槛挡不住搜索范围外的垃圾匹配" },
+  () => {
+    for (const tops of [[0, 100], [0, 800]]) {
+      const result = stitchTops(tops);
+      assert.ok(result.warnings.length > 0, `tops=${tops}`);
+    }
+  },
+);
+
+test("钉住疑似 bug F-1：前进 100（重叠 300 行）被误判为回弹，第二帧整帧不贴、零告警", () => {
+  const estimate = estimateShift(
+    toGray(screenAt(0), WIDTH, VIEW),
+    toGray(screenAt(100), WIDTH, VIEW),
+    WIDTH,
+    VIEW,
+  );
+  assert.equal(estimate.dy, -60);
+  assert.ok(estimate.conf >= 0.5 && estimate.conf < 0.9, `conf=${estimate.conf}`);
+
+  const result = stitchTops([0, 100]);
+  assert.deepEqual(result.offsets, [0]);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(result.warnings, []);
+  assert.equal(result.height, VIEW);
+});
+
+test("钉住疑似 bug F-2：零重叠（前进 800）被贴在 21px 处、零告警", () => {
+  const estimate = estimateShift(
+    toGray(screenAt(0), WIDTH, VIEW),
+    toGray(screenAt(800), WIDTH, VIEW),
+    WIDTH,
+    VIEW,
+  );
+  assert.equal(estimate.dy, 21);
+  assert.ok(estimate.conf >= 0.5 && estimate.conf < 0.9, `conf=${estimate.conf}`);
+
+  const result = stitchTops([0, 800]);
+  assert.deepEqual(result.offsets, [0, 21]);
+  assert.equal(result.skipped, 0);
+  assert.deepEqual(result.warnings, []);
+});
