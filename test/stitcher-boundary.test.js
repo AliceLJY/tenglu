@@ -9,6 +9,7 @@ const {
   MATCH_CONF_MIN,
   dedupeLines,
   estimateShift,
+  graphemeLength,
   maxMeasurableAdvance,
   pickKeyframes,
   stitch,
@@ -161,23 +162,34 @@ test("输出去重：超出窗口（40 行）的长句重复保留", () => {
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug E：去重按 UTF-16 码元数长度，emoji / 扩展区汉字（代理对）按 2 计，
-// 4 个 emoji 的短消息被当成长行去掉（拼丢）
+// bug E：去重长度以前按 UTF-16 码元数，emoji / 扩展区汉字（代理对）按 2 计，
+// 4 个 emoji 的短消息被当成长行去掉。现在按字素（看上去几个字）计。
 // ---------------------------------------------------------------------------
 
-test(
-  "四个字符的短消息无论是汉字还是 emoji 都应按短行保留",
-  { todo: "疑似 bug E：dedupeLines 用 t.length 计长度，代理对算 2" },
-  () => {
-    assert.deepEqual(dedupeLines(["😂😂😂😂", "😂😂😂😂"]), ["😂😂😂😂", "😂😂😂😂"]);
-  },
-);
-
-test("钉住疑似 bug E：4 个汉字的重复保留，4 个 emoji 的重复被删掉一条", () => {
+test("四个字符的短消息无论是汉字还是 emoji 都应按短行保留", () => {
+  assert.deepEqual(dedupeLines(["😂😂😂😂", "😂😂😂😂"]), ["😂😂😂😂", "😂😂😂😂"]);
   assert.deepEqual(dedupeLines(["哈哈哈哈", "哈哈哈哈"]), ["哈哈哈哈", "哈哈哈哈"]);
-  assert.equal(Array.from("😂😂😂😂").length, 4);
-  assert.equal("😂😂😂😂".length, 8);
-  assert.deepEqual(dedupeLines(["😂😂😂😂", "😂😂😂😂"]), ["😂😂😂😂"]);
+  // 扩展区汉字（𠀀 U+20000、𪚥 U+2A6A5）同样是代理对。
+  assert.deepEqual(dedupeLines(["𠀀𪚥𠀀𪚥", "𠀀𪚥𠀀𪚥"]), ["𠀀𪚥𠀀𪚥", "𠀀𪚥𠀀𪚥"]);
+});
+
+test("八个字素以上的重复行照常去重，emoji 也按字素数门槛", () => {
+  const eightEmoji = "😂".repeat(8);
+  assert.deepEqual(dedupeLines([eightEmoji, eightEmoji]), [eightEmoji]);
+  const sevenEmoji = "😂".repeat(7);
+  assert.deepEqual(dedupeLines([sevenEmoji, sevenEmoji]), [sevenEmoji, sevenEmoji]);
+});
+
+test("字素计数：组合成一个字的 emoji 序列只算 1", () => {
+  assert.equal(graphemeLength("哈哈哈哈"), 4);
+  assert.equal(graphemeLength("😂😂😂😂"), 4);
+  assert.equal(graphemeLength("𠀀𪚥"), 2);
+  assert.equal(graphemeLength("👍🏽"), 1); // 肤色
+  assert.equal(graphemeLength("👨‍👩‍👧"), 1); // ZWJ 家庭
+  assert.equal(graphemeLength("❤️"), 1); // 变体选择符
+  assert.equal(graphemeLength("🇨🇳🇺🇸"), 2); // 两面国旗
+  assert.equal(graphemeLength("1️⃣"), 1); // 键帽
+  assert.equal(graphemeLength("é"), 1); // e + 组合重音
 });
 
 // ---------------------------------------------------------------------------

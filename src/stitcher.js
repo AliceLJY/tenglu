@@ -451,6 +451,51 @@ const PRESETS = {
   generic:     { preScan: 24, mode: "plain",  anchorStride: 3 },
 };
 
+/** 附着在前一个字符上、不单独成字的码点：组合附加符号、变体选择符、肤色、标签、键帽。 */
+function isGraphemeExtend(cp) {
+  return (cp >= 0x0300 && cp <= 0x036F) ||
+    (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+    (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+    (cp >= 0x20D0 && cp <= 0x20FF) ||
+    (cp >= 0xFE00 && cp <= 0xFE0F) ||
+    (cp >= 0xFE20 && cp <= 0xFE2F) ||
+    (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+    (cp >= 0xE0020 && cp <= 0xE007F) ||
+    (cp >= 0xE0100 && cp <= 0xE01EF);
+}
+
+/**
+ * 按「看上去是几个字」计长度（字素簇的近似），不按 UTF-16 码元：emoji 和扩展区汉字
+ * 在 JS 字符串里占 2 个码元，以前 4 个 emoji 会被当成 8 字长行去重。
+ * 不用 Intl.Segmenter：Hermes 未必带，且两端结果要一致。覆盖的合并规则：
+ * 组合附加符号 / 变体选择符 / 肤色 / 标签序列、ZWJ 连起来的 emoji、成对的国旗区域指示符。
+ */
+function graphemeLength(text) {
+  let count = 0;
+  let joinNext = false;
+  let openRegional = false;
+  for (const ch of String(text)) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x200D) {
+      joinNext = count > 0;
+      continue;
+    }
+    if (count > 0 && isGraphemeExtend(cp)) continue;
+    if (joinNext) {
+      joinNext = false;
+      continue;
+    }
+    const regional = cp >= 0x1F1E6 && cp <= 0x1F1FF;
+    if (regional && openRegional) {
+      openRegional = false;
+      continue;
+    }
+    openRegional = regional;
+    count += 1;
+  }
+  return count;
+}
+
 /**
  * 输出层去重：拼接产生的重影会让同一段内容出现两次。
  *
@@ -458,7 +503,7 @@ const PRESETS = {
  * 所以位移估计偏保守、宁可多贴一帧，重叠部分交给这里收拾。
  *
  * 只去"长行 + 近距离"的重复：
- *   - 短行不动（"哈哈哈""真的""是的"在真实对话里本来就会重复出现）
+ *   - 短行不动（"哈哈哈""真的""是的"在真实对话里本来就会重复出现）；长短按 graphemeLength 数
  *   - 窗口限定在最近 WINDOW 行内（重影总是近距离的；隔了几百行的相同长句更可能是真内容）
  *
  * 这是第二道防线：第一道在拼接层（stitch 跳过负位移帧，回弹修复后小红书 OCR
@@ -470,7 +515,7 @@ function dedupeLines(lines, opts = {}) {
   const out = [];
   for (const line of lines) {
     const t = line.trim();
-    if (t.length >= MINLEN) {
+    if (graphemeLength(t) >= MINLEN) {
       const from = Math.max(0, out.length - WINDOW);
       if (out.slice(from).some(x => x.trim() === t)) continue;
     }
@@ -490,6 +535,7 @@ module.exports = {
   estimateShift,
   estimateShiftCoarse,
   estimateShiftCoarsePrepared,
+  graphemeLength,
   maxMeasurableAdvance,
   pickKeyframes,
   prepareCoarseGray,
