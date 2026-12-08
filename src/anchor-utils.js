@@ -2,6 +2,10 @@ const ANCHOR_CONFIG = Object.freeze({
   shiftTolerance: 3,
   fixedBand: 20,
   fixedRatio: 0.8,
+  // 帧太少时统计不出什么是固定界面：2 帧里两条不同的行碰巧落在同一条 20px 带，
+  // 就够 100% 命中。CC 实测（按评论区形状随机生成）静默丢行比例：2 帧约 13%、
+  // 3 帧约 2%、5 帧约 1.3%、8 帧以上基本为 0。少于这个帧数时不删、只告警。
+  fixedMinFrames: 8,
   dedupWindow: 90,
   sameBoxOverlap: 0.6,
   alignTolerance: 30,
@@ -13,8 +17,6 @@ const ANCHOR_CONFIG = Object.freeze({
   fuzzyRescueVote: 0.6,
   dedupeVariantSimilarity: 0.8,
 });
-
-const WECHAT_TIME = /^(昨天\s*)?\d{1,2}[:：]\d{2}$/;
 
 function normalizeText(text) {
   return text.replace(/[\s，。、,.…"']/g, "");
@@ -102,6 +104,55 @@ function findFixedBands(frames) {
     if (count / frames.length >= ANCHOR_CONFIG.fixedRatio) fixed.add(band);
   }
   return fixed;
+}
+
+/*
+ * 「画面没动」的判据（第三轮 2）。第二轮要求相邻两帧每行文字和坐标全等，真实识别结果上几乎不触发：
+ * CC 在两段基线里数过，像素上没动的 79 对相邻帧只认出 4 对（同一画面两次识别会差一两个字、
+ * 框会抖一两个像素）。现在改成：测得位移为 0，且两帧里大多数行能一一对上。
+ *   STILL_LINE_RATIO        对上的行占两帧里行数较多那一帧的比例下限。八成：留出一两行识别抖动
+ *                           （漏一行、多一行碎字）的余地，又不会把只有标题栏、状态栏对得上的滚动帧算成没动
+ *                           （滚动时对得上的只有固定界面那几行，远不到八成）。
+ *   STILL_POSITION_TOLERANCE 对上的两行纵、横坐标最多差几个像素。4px：OCR 框在同一画面上的抖动是一两个像素，
+ *                           真滚动哪怕最慢一帧也有十几像素以上；和锚点聚类的 shiftTolerance（3px）同一量级。
+ *   STILL_TEXT_SIMILARITY   两行文字算「对得上」的相似度下限。0.8：十个字差两个字仍算同一行，
+ *                           和去重里认同一文本变体的 dedupeVariantSimilarity 一致。
+ */
+const STILL_LINE_RATIO = 0.8;
+const STILL_POSITION_TOLERANCE = 4;
+const STILL_TEXT_SIMILARITY = 0.8;
+
+/**
+ * 画面没动的帧：和前一帧测得位移为 0，且大多数行文字对得上、坐标差在几个像素内。
+ * 停着不动的帧会让每一条正文都「每帧同一位置」，统计固定界面时会被当成标题栏删掉，
+ * 所以统计固定带只看画面不同的帧。没有字的帧不算没动，它归「没识别到内容」。
+ */
+function stillFrameFlags(frames) {
+  const textLines = frame => frame.lines
+    .map(line => ({ ...line, key: normalizeText(line.text) }))
+    .filter(line => line.key);
+  const lines = frames.map(textLines);
+  return lines.map((current, index) => {
+    if (index === 0 || !current.length) return false;
+    const previous = lines[index - 1];
+    if (!previous.length) return false;
+    const measured = estimateShift(frames[index - 1].lines, frames[index].lines, new Set());
+    if (measured.total > 0 && Math.abs(measured.shift) > STILL_POSITION_TOLERANCE) return false;
+    const used = new Set();
+    let matched = 0;
+    for (const line of current) {
+      const partner = previous.findIndex((other, at) =>
+        !used.has(at) &&
+        Math.abs(other.y - line.y) <= STILL_POSITION_TOLERANCE &&
+        Math.abs(other.x - line.x) <= STILL_POSITION_TOLERANCE &&
+        (other.key === line.key || textSimilarity(other.key, line.key) >= STILL_TEXT_SIMILARITY)
+      );
+      if (partner < 0) continue;
+      used.add(partner);
+      matched += 1;
+    }
+    return matched / Math.max(current.length, previous.length) >= STILL_LINE_RATIO;
+  });
 }
 
 function clusterDiffs(diffs) {
@@ -295,8 +346,37 @@ function estimateShift(previous, current, fixedBands, options = {}) {
   };
 }
 
+function skippedFrameWarnings(shifts) {
+  const warnings = [];
+  for (const edge of ["leading", "trailing", "all"]) {
+    const entries = shifts
+      .map((shift, index) => ({ shift, index }))
+      .filter(({ shift }) => shift.skippedEmpty && shift.edge === edge);
+    if (!entries.length) continue;
+    const count = edge === "all" ? entries.length + 1 : entries.length;
+    const where = { leading: "开头", trailing: "末尾", all: "全部" }[edge];
+    const names = {
+      leading: `${entries[0].shift.from}…${entries.at(-1).shift.from}`,
+      trailing: `${entries[0].shift.to}…${entries.at(-1).shift.to}`,
+      all: `${entries[0].shift.from}…${entries.at(-1).shift.to}`,
+    }[edge];
+    const estimatedLines = entries.reduce((sum, { shift }) => sum + (shift.estimatedLines ?? 0), 0);
+    warnings.push({
+      pair: names,
+      index: entries[0].index,
+      reasons: [
+        `${where}有 ${count} 帧没识别到内容（空白或只有极短文字），已跳过` +
+        (estimatedLines ? `；这几帧里的 ${estimatedLines} 行短文字已放在跳过处，这 ${estimatedLines} 行位置是估的` : ""),
+      ],
+      skipped: count,
+    });
+  }
+  return warnings;
+}
+
 function checkAnchors(shifts) {
-  return shifts.map((shift, index) => {
+  const measured = shifts.map((shift, index) => {
+    if (shift.skippedEmpty) return null;
     const ratio = shift.total ? shift.votes / shift.total : 0;
     const fuzzyCandidateTotal = shift.fuzzyCandidateTotal ?? 0;
     const fuzzyCandidateVotes = shift.fuzzyCandidateVotes ?? 0;
@@ -321,35 +401,188 @@ function checkAnchors(shifts) {
         `${ANCHOR_CONFIG.minVote * 100}%）`,
       );
     }
+    if (shift.skippedBefore) {
+      const lines = shift.skippedLines ?? 0;
+      reasons.unshift(
+        `中间有 ${shift.skippedBefore} 帧没识别到内容（空白或只有极短文字），已跳过，` +
+        "前后两帧直接互算位移" +
+        (!lines
+          ? ""
+          : shift.skippedLinesPlacement === "interpolated"
+            ? `；这几帧里的 ${lines} 行短文字按前后两帧位移` +
+              `${shift.skippedBefore === 1 ? "的中点" : "等分"}放入`
+            : `；这几帧里的 ${lines} 行短文字已放在跳过处，这 ${lines} 行位置是估的`),
+      );
+    }
     return reasons.length
-      ? { pair: `${shift.from}→${shift.to}`, index, reasons }
+      ? {
+          pair: `${shift.bridgeFrom ?? shift.from}→${shift.to}`,
+          index,
+          reasons,
+          ...(shift.skippedBefore ? { skipped: shift.skippedBefore } : {}),
+        }
       : null;
   }).filter(Boolean);
+  return [...measured, ...skippedFrameWarnings(shifts)].sort((a, b) => a.index - b.index);
+}
+
+/** 实际测过位移（没被跳过）且没有锚点问题的相邻对数量。 */
+function countPassedAnchorPairs(shifts, warnings) {
+  const warned = new Set(
+    warnings.filter(warning => !warning.reasons.every(reason => /已跳过/.test(reason)))
+      .map(warning => warning.index),
+  );
+  return shifts.filter((shift, index) => !shift.skippedEmpty && !warned.has(index)).length;
+}
+
+/**
+ * 一帧里有没有可以拿来定位的字：去掉疑似固定带之后，至少一行归一化后 ≥ 4 字。
+ * 空帧（转场、加载、OCR 全空）或只剩极短碎字的帧没有这种行，和任何帧都测不出位移。
+ */
+function hasAnchorableContent(frame, fixedBands) {
+  return anchorLines(frame.lines, fixedBands).length > 0;
+}
+
+function skippedShiftEntry(frames, index, cumulativeShift, extra) {
+  return {
+    from: frames[index - 1].name,
+    to: frames[index].name,
+    shift: 0,
+    votes: 0,
+    total: 0,
+    exactTotal: 0,
+    fuzzyCandidates: 0,
+    fuzzyAccepted: 0,
+    fuzzyRejected: 0,
+    fuzzyRescue: false,
+    cumulativeShift,
+    skippedEmpty: true,
+    ...extra,
+  };
+}
+
+function isReliableEstimate(estimate) {
+  return estimate.total >= ANCHOR_CONFIG.minAnchor &&
+    estimate.votes / (estimate.total || 1) >= ANCHOR_CONFIG.minVote;
+}
+
+/**
+ * 被跳过的帧自己带的短文字（「好的」「嗯嗯」这类，不在疑似固定带里），按估计的位置放进长图。
+ * 誊录宁可多不可少：修 A 之前这些行是留下的。同一位置附近已经放过同样文字的就不再放，
+ * 免得同一条短消息在停着的几帧里重复出现。返回实际放进去的行数。
+ */
+function placeEstimatedLines(placed, frame, gyShift, fixedBands) {
+  let kept = 0;
+  for (const line of frame.lines) {
+    const key = normalizeText(line.text);
+    if (!key || fixedBands.has(bandForY(line.y))) continue;
+    const gy = line.y + gyShift;
+    if (placed.some(other =>
+      normalizeText(other.text) === key &&
+      Math.abs(other.gy - gy) <= ANCHOR_CONFIG.dedupWindow
+    )) continue;
+    placed.push({ ...line, gy, estimatedPosition: true });
+    kept += 1;
+  }
+  return kept;
 }
 
 function placeFrames(frames, fixedBands, options = {}) {
-  const shifts = [];
+  // shifts 与相邻帧一一对应（shifts[k] 是第 k 帧→第 k+1 帧），去重按 frameIndex 切片取路径。
+  // 没有可定位内容的帧不记成位移 0 参与拼接：跳过它，让它前后两帧直接互算。
+  // 跳过的那几对记 skippedEmpty，并抄写跨过它们那一次互算的票数，保证路径可信度一致。
+  // 跳过的帧里自己带的短文字照样放进长图：前后互算可信时按位移比例（一帧就是中点）插值，
+  // 不可信或在开头、末尾、全部跳过时放在跳过处，并记 estimatedLines 供告警写明「位置是估的」。
+  const shifts = Array(Math.max(frames.length - 1, 0)).fill(null);
+  // 定位只用疑似固定带之外的行；跳过帧里的短文字只在「真的会删」的固定带上才不放：
+  // 帧数不足 8 帧时固定界面本来就不删，落在疑似固定带上的短消息也照常留住（第三轮 3）。
+  const dropBands = options.dropBands ?? fixedBands;
+  const anchorable = frames.map(frame => hasAnchorableContent(frame, fixedBands));
+  const first = anchorable.indexOf(true);
+  if (first < 0) {
+    const placed = [];
+    let estimatedLines = 0;
+    for (const frame of frames) {
+      estimatedLines += placeEstimatedLines(placed, frame, 0, dropBands);
+    }
+    for (let index = 1; index < frames.length; index++) {
+      shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "all" });
+    }
+    if (shifts.length) shifts[0].estimatedLines = estimatedLines;
+    return { cumulativeShift: 0, placed, shifts, skippedFrameCount: frames.length };
+  }
+
   let cumulativeShift = 0;
-  const placed = frames[0].lines.map(line => ({ ...line, gy: line.y }));
-  for (let index = 1; index < frames.length; index++) {
+  let reference = first;
+  let skippedFrameCount = first;
+  const placed = frames[first].lines.map(line => ({ ...line, gy: line.y }));
+  let leadingLines = 0;
+  for (let index = 0; index < first; index++) {
+    leadingLines += placeEstimatedLines(placed, frames[index], 0, dropBands);
+  }
+  for (let index = 1; index <= first; index++) {
+    shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "leading" });
+  }
+  if (first > 0) shifts[0].estimatedLines = leadingLines;
+
+  for (let index = first + 1; index < frames.length; index++) {
+    if (!anchorable[index]) {
+      skippedFrameCount += 1;
+      continue;
+    }
     const estimate = estimateShift(
-      frames[index - 1].lines,
+      frames[reference].lines,
       frames[index].lines,
       fixedBands,
       options,
     );
+    // 判成「画面没动」的帧，位移就按 0 记：识别框一两个像素的抖动会让投票落在 ±2，
+    // 停十几帧就累积成十几像素的漂移，后面的帧整体错位、去重合不上而重复输出。
+    if (options.stillFrames?.[index] && reference === index - 1) estimate.shift = 0;
+    const skippedBetween = index - reference - 1;
+    const interpolate = isReliableEstimate(estimate);
+    let skippedLines = 0;
+    for (let skipped = reference + 1; skipped < index; skipped++) {
+      shifts[skipped - 1] = skippedShiftEntry(frames, skipped, cumulativeShift, {
+        votes: estimate.votes,
+        total: estimate.total,
+      });
+      const step = interpolate
+        ? Math.round(estimate.shift * (skipped - reference) / (index - reference))
+        : 0;
+      skippedLines += placeEstimatedLines(
+        placed, frames[skipped], cumulativeShift + step, dropBands,
+      );
+    }
     cumulativeShift += estimate.shift;
-    shifts.push({
+    shifts[index - 1] = {
       from: frames[index - 1].name,
       to: frames[index].name,
       ...estimate,
       cumulativeShift,
-    });
+      ...(skippedBetween
+        ? {
+            bridgeFrom: frames[reference].name,
+            skippedBefore: skippedBetween,
+            skippedLines,
+            skippedLinesPlacement: interpolate ? "interpolated" : "at-skip",
+          }
+        : {}),
+    };
     for (const line of frames[index].lines) {
       placed.push({ ...line, gy: line.y + cumulativeShift });
     }
+    reference = index;
   }
-  return { cumulativeShift, placed, shifts };
+  let trailingLines = 0;
+  for (let index = reference + 1; index < frames.length; index++) {
+    shifts[index - 1] = skippedShiftEntry(frames, index, cumulativeShift, {
+      edge: "trailing",
+    });
+    trailingLines += placeEstimatedLines(placed, frames[index], cumulativeShift, dropBands);
+  }
+  if (reference + 1 < frames.length) shifts[reference].estimatedLines = trailingLines;
+  return { cumulativeShift, placed, shifts, skippedFrameCount };
 }
 
 function boxContainment(a, b) {
@@ -478,6 +711,8 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
   }
   const sorted = [...lines].sort((a, b) => a.gy - b.gy || a.x - b.x);
   const groups = [];
+  // 位置只靠模糊锚点救援得来的那几对：按这个位置去掉的行逐对计数，供告警用（bug B）。
+  const rescueRemovals = new Map();
   for (const line of sorted) {
     if (!normalizeText(line.text)) continue;
     let merged = false;
@@ -488,6 +723,17 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
       if (previous.frameIndex === line.frameIndex ||
           !hasReliableShiftPath(previous, line, shifts)) continue;
       if (boxContainment(previous, line) < ANCHOR_CONFIG.sameBoxOverlap) continue;
+      // 跳过帧里按估计位置放进来的短文字：位置是猜的，只和完全相同的文字合并，
+      // 不让它因为框碰巧重叠就被别的行当成 OCR 变体吞掉。
+      if ((previous.estimatedPosition || line.estimatedPosition) &&
+          normalizeText(previous.text) !== normalizeText(line.text)) continue;
+      const low = Math.min(previous.frameIndex, line.frameIndex);
+      const high = Math.max(previous.frameIndex, line.frameIndex);
+      for (let pathIndex = low; pathIndex < high; pathIndex++) {
+        if (shifts[pathIndex]?.fuzzyRescue) {
+          rescueRemovals.set(pathIndex, (rescueRemovals.get(pathIndex) ?? 0) + 1);
+        }
+      }
       group.observations.push(line);
       if (charLength(line.text) > charLength(previous.text)) {
         group.longerSelected = line;
@@ -546,6 +792,9 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
       ).length,
       variantSimilarityThreshold,
     },
+    rescueRemovals: [...rescueRemovals.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, removed]) => ({ index, removed })),
     details: selections.filter(selection =>
       selection.kind === "strict-majority" ||
       selection.kind === "unrelated-majority-rejected"
@@ -565,25 +814,100 @@ function dedupePlacedLines(lines, shifts, options = {}) {
   return dedupePlacedLineGroups(lines, shifts, options).lines;
 }
 
+/**
+ * 帧数不足、固定界面不删的时候（第三轮 4）：标题栏、状态栏、输入框这类字在每个滚动位置都出现一次，
+ * 停在几个位置就重复几行（6 个位置各停 4 帧，重复十几行；main 上按固定界面删掉是 0 行）。
+ * 一行算界面字要同时满足：落在疑似固定带上；同样的文字在屏幕上的纵、横坐标都相同（差不超过几个像素）；
+ * 出现的滚动位置数不少于「画面不同的帧数 × fixedRatio」（至少两个）。这样的行只留最上面一份，其余行为不变。
+ * 后两个条件是为了不误删正文：滚动后恰好落在同一屏幕高度的几条相同短消息（「好的」），
+ * 发言人不同时横坐标不同，而且不会每个滚动位置都在；界面字两样都满足。
+ * 聊天里真的重复发的同一句话，在同一帧里纵坐标不同，滚动后屏幕纵坐标也跟着变，不会被合并。
+ */
+function collapseRepeatedInterfaceLines(lines, candidateFixedBands, movingFrameCount = 2) {
+  const minPositions = Math.max(2, Math.ceil(ANCHOR_CONFIG.fixedRatio * movingFrameCount));
+  const groups = [];
+  for (const line of lines) {
+    if (!candidateFixedBands.has(bandForY(line.y))) continue;
+    const key = normalizeText(line.text);
+    const group = groups.find(item =>
+      item.key === key &&
+      Math.abs(item.y - line.y) <= STILL_POSITION_TOLERANCE &&
+      Math.abs(item.x - line.x) <= STILL_POSITION_TOLERANCE
+    );
+    if (group) group.lines.push(line);
+    else groups.push({ key, x: line.x, y: line.y, lines: [line] });
+  }
+  const drop = new Set();
+  for (const group of groups) {
+    const positions = [];
+    for (const line of group.lines) {
+      if (!positions.some(gy => Math.abs(gy - line.gy) <= STILL_POSITION_TOLERANCE)) positions.push(line.gy);
+    }
+    if (positions.length < minPositions) continue;
+    const ordered = [...group.lines].sort((a, b) => a.gy - b.gy || a.frameIndex - b.frameIndex);
+    for (const line of ordered.slice(1)) drop.add(line);
+  }
+  return { lines: lines.filter(line => !drop.has(line)), collapsed: drop.size };
+}
+
 function analyzeAnchorFrames(frames, options = {}) {
   if (!Array.isArray(frames) || frames.length < 2) {
     throw new RangeError("文本锚点路径至少需要 2 帧");
   }
-  const fixedBands = findFixedBands(frames);
-  const placedResult = placeFrames(frames, fixedBands, options);
+  // 固定界面只在画面不同的帧之间统计：停着没动的帧不算数，只剩一帧画面时什么都不当固定界面。
+  const still = stillFrameFlags(frames);
+  const movingFrames = frames.filter((_, index) => !still[index]);
+  const stillFrameCount = frames.length - movingFrames.length;
+  const candidateFixedBands = movingFrames.length >= 2 ? findFixedBands(movingFrames) : new Set();
+  // 帧数不够时，疑似固定界面的带仍然不拿来当锚点（状态栏时间这类每帧同位置的字
+  // 会给位移 0 投票），但不再据此删行：分不清是固定界面还是碰巧同高的两条内容。
+  const tooFewFrames = movingFrames.length < ANCHOR_CONFIG.fixedMinFrames;
+  const fixedBands = tooFewFrames ? new Set() : candidateFixedBands;
+  const frameCountText = stillFrameCount
+    ? `画面不同的只有 ${movingFrames.length} 帧（共 ${frames.length} 帧，其余 ${stillFrameCount} 帧画面没动）`
+    : `只有 ${frames.length} 帧`;
+  const placedResult = placeFrames(frames, candidateFixedBands, { ...options, stillFrames: still, dropBands: fixedBands });
   const isFixed = line => fixedBands.has(bandForY(line.y));
   const content = placedResult.placed.filter(
     line => !isFixed(line) && normalizeText(line.text),
   );
-  const deduped = dedupePlacedLineGroups(content, placedResult.shifts);
+  const interface_ = tooFewFrames
+    ? collapseRepeatedInterfaceLines(content, candidateFixedBands, movingFrames.length)
+    : { lines: content, collapsed: 0 };
+  // 这条只是提示（内容一行没少），不计入结果的 status；合并掉的界面字有几行顺带说明，没有就不写。
+  const layoutWarnings = tooFewFrames && candidateFixedBands.size
+    ? [
+        `${frameCountText}，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
+        `疑似固定界面的 ${candidateFixedBands.size} 条横带没有删除；` +
+        "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。" +
+        (interface_.collapsed ? `重复的界面字 ${interface_.collapsed} 行只留了一份。` : ""),
+      ]
+    : [];
+  const deduped = dedupePlacedLineGroups(interface_.lines, placedResult.shifts);
+  const anchorWarnings = checkAnchors(placedResult.shifts);
+  // bug B 只告警不改逻辑：零重叠、模板相似的两帧可能被模糊救援定成假位移，
+  // 去重随之把对面帧的行当重影删掉。随机评论区形状 2 万次未触发，所以不改去重，
+  // 只在确实走了救援路径、又按它删了行时说一声。
+  const dedupeWarnings = deduped.rescueRemovals.map(({ index, removed }) => {
+    const shift = placedResult.shifts[index];
+    return `${shift.bridgeFrom ?? shift.from}→${shift.to}: ` +
+      `这一对没有足够的完全相同文本，只靠相似文本（模糊锚点）定位，按这个位置去掉了 ${removed} 行重复；` +
+      "如果两帧其实没有重叠（比如格式相同、只差一两个字的评论或通知），这些行可能被误删。";
+  });
   return {
     ...placedResult,
     fixedBands,
+    candidateFixedBands,
+    layoutWarnings,
+    stillFrameCount,
+    collapsedInterfaceLines: interface_.collapsed,
     contentLineCount: content.length,
     uniqueLines: deduped.lines,
     dedupeStats: deduped.stats,
     dedupeDetails: deduped.details,
-    anchorWarnings: checkAnchors(placedResult.shifts),
+    anchorWarnings,
+    dedupeWarnings,
+    anchorPassedCount: countPassedAnchorPairs(placedResult.shifts, anchorWarnings),
   };
 }
 
@@ -733,7 +1057,8 @@ function prepareWechatMessages(lines) {
 
   const groups = [];
   for (const line of lines) {
-    if (WECHAT_TIME.test(line.text.trim())) continue;
+    // 时间戳、撤回提示这类系统行居中显示，靠「既不左对齐也不右对齐」去掉；
+    // 不按词面猜时间：左右对齐的气泡里正文恰好是「7:30」也是一条消息。
     if (!leftHit(line) && !rightHit(line)) continue;
     let current = null;
     let bestDy = Infinity;

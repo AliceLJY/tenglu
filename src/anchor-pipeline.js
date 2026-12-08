@@ -297,15 +297,20 @@ export async function processAnchorRecording(
     const cleanupWarnings = cleanup.remaining
       ? [`临时 JPEG 连续清理 ${cleanup.attemptCount} 次后仍残留 ${cleanup.remaining} 个。`]
       : [];
-    const allWarnings = [
+    // 只有这几类意味着内容可能缺、重或错位，才把结果标成 warning（App 会据此建议换拼接路径）。
+    // 帧数不足时「固定界面没删」的提示照常放进 warnings 返回，但不影响 status：
+    // 内容一行没少，只是可能多出几行标题栏。
+    const contentWarnings = [
       ...anchorWarnings,
+      ...analysis.dedupeWarnings,
       ...rendered.speakerWarnings,
       ...cleanupWarnings,
     ];
+    const allWarnings = [...analysis.layoutWarnings, ...contentWarnings];
 
     return {
       engine: "anchor",
-      status: anchorResultStatus(allWarnings, timingWarning),
+      status: anchorResultStatus(contentWarnings, timingWarning),
       markdown: rendered.markdown,
       timingWarning,
       warnings: allWarnings,
@@ -324,7 +329,8 @@ export async function processAnchorRecording(
         frameHeight,
         fixedBandCount: analysis.fixedBands.size,
         anchorPairCount: analysis.shifts.length,
-        anchorPassedCount: analysis.shifts.length - analysis.anchorWarnings.length,
+        anchorPassedCount: analysis.anchorPassedCount,
+        skippedFrameCount: analysis.skippedFrameCount,
         cumulativeShift: analysis.cumulativeShift,
         ocrLineCount: frames.reduce((sum, frame) => sum + frame.lines.length, 0),
         contentLineCount: analysis.contentLineCount,

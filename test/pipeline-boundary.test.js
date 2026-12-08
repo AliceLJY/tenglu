@@ -5,7 +5,7 @@
 // expo-video-thumbnails、ML Kit 和本地原生模块。这里用 node:module 的同步钩子：
 //   - 把这些原生依赖解析成本文件里的假实现（不联网、不碰设备）；
 //   - 加载两个管线文件时在源码前补一行 createRequire，让其中的 require() 在 Node 里可用。
-// src/ 下的文件一个字都不改，被测的是原始源码。
+// 钩子只在内存里补那一行，磁盘上 src/ 的文件不动，被测的就是仓里的源码。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -140,11 +140,11 @@ test.before(async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 拼接路径用的假录屏：上下各 60px 固定栏，中间 480px 是匀速滚动的纹理
+// 拼接路径用的假录屏：上下各 60px 固定栏，中间 1080px 是匀速滚动的纹理
 // ---------------------------------------------------------------------------
 
 const VIDEO_W = 32;
-const VIDEO_H = 1200; // 滚动区 1080px；小于 900px 的情况见文件末尾的疑似 bug
+const VIDEO_H = 1200; // 滚动区 1080px；小于 900px 的情况见文件末尾的 F-3
 const BAR = 60;
 const SPEED = 0.1; // px / ms，即每 250ms 前进 25px
 
@@ -231,7 +231,8 @@ test("uniformTimes：1ms 的录屏请求 12 帧预扫，得到 12 个相同时�
   assert.deepEqual(uniformTimes(5000, 1), [0]);
 });
 
-test("ocrSegmentRanges：长图超过 1200px 就会多出一段被上一段完全覆盖的尾段（只多花一次 OCR）", () => {
+// 现状记录：多出来的尾段完全被上一段覆盖，是白做的一次 OCR（只影响耗时，不影响内容）。
+test("现状记录：ocrSegmentRanges 长图超过 1200px 就会多出一段被上一段完全覆盖的尾段（只多花一次 OCR）", () => {
   assert.deepEqual(ocrSegmentRanges(1400, 1400, 200), [
     { top: 0, height: 1400 },
     { top: 1200, height: 200 },
@@ -261,6 +262,37 @@ test("拼接路径：没有文件或时长为 0 时明确报错，一帧都不�
   assert.equal(fakes.thumbnailCalls.length, 0);
 });
 
+/**
+ * 进度文案只断言关键字段：阶段的先后、每个阶段回调了几次、计数是不是从 1 数到总数。
+ * 「预扫 3/24」→ { stage: "预扫", n: 3, total: 24 }；没有计数的阶段 n/total 为 null。
+ * 文案措辞改了不该让这些测试变红。
+ */
+function parseProgress(message) {
+  const match = /^(.*?)\s*(\d+)\/(\d+)$/.exec(message);
+  return match
+    ? { stage: match[1], n: Number(match[2]), total: Number(match[3]) }
+    : { stage: message, n: null, total: null };
+}
+
+function progressStages(messages) {
+  const stages = [];
+  for (const { stage, n, total } of messages.map(parseProgress)) {
+    const last = stages.at(-1);
+    if (last && last.stage === stage) {
+      last.count += 1;
+      last.ns.push(n);
+    } else {
+      stages.push({ stage, count: 1, total, ns: [n] });
+    }
+  }
+  return stages;
+}
+
+function assertCountsUp(stage) {
+  if (stage.total == null) return;
+  assert.deepEqual(stage.ns, Array.from({ length: stage.total }, (_, index) => index + 1), stage.stage);
+}
+
 test("拼接路径：3 秒录屏的进度回调次数与顺序", async () => {
   const fakes = resetFakes();
   installStitchVideo(fakes);
@@ -273,17 +305,20 @@ test("拼接路径：3 秒录屏的进度回调次数与顺序", async () => {
   );
 
   const keyframes = result.stats.keyframeCount;
-  assert.deepEqual(progress, [
-    ...Array.from({ length: 24 }, (_, index) => `预扫 ${index + 1}/24`),
-    ...Array.from({ length: 12 }, (_, index) => `取帧与位移 ${index + 1}/12`),
-    ...Array.from({ length: keyframes }, (_, index) => `准备关键帧 ${index + 1}/${keyframes}`),
-    "拼接长图",
-    "BMP 编码",
+  const stages = progressStages(progress);
+  assert.deepEqual(stages.map(stage => [stage.count, stage.total]), [
+    [24, 24], // 预扫
+    [12, 12], // 取帧与位移
+    [keyframes, keyframes], // 准备关键帧
+    [1, null], // 拼接长图
+    [1, null], // BMP 编码
     // 1355px 本来一段 1400px 就装得下，但分段步长是 1200，所以还会多跑一段被完全覆盖的尾段。
-    "OCR 1/2",
-    "OCR 2/2",
-    "整理 Markdown",
+    [2, 2], // OCR
+    [1, null], // 整理 Markdown
   ]);
+  stages.forEach(assertCountsUp);
+  assert.match(stages[0].stage, /预扫/);
+  assert.match(stages[5].stage, /OCR/);
   assert.equal(result.stats.scrollTop, BAR);
   assert.equal(result.stats.scrollBottom, VIDEO_H - BAR);
   // 最后一帧 2750ms 滚了 275px：长图 = 滚动区 1080 + 275，一像素不差。
@@ -320,7 +355,7 @@ test("拼接路径：60 秒录屏 240 帧，长图高度与真实滚动距离一
   );
 
   assert.equal(result.stats.frameCount, 240);
-  assert.equal(progress.filter(message => message.startsWith("取帧与位移 ")).length, 240);
+  assert.equal(progressStages(progress)[1].count, 240);
   assert.equal(result.stats.height, 1080 + Math.round(59_750 * SPEED));
   assert.deepEqual(result.warnings, []);
   assert.equal(fakes.files.size, 0);
@@ -354,8 +389,10 @@ test("拼接路径：中途第 6 个位移帧抛错时整次失败、原样抛�
     ),
     { message: "解码器崩了" },
   );
-  assert.equal(progress.at(-1), "取帧与位移 6/12");
-  assert.ok(!progress.includes("拼接长图"));
+  // 停在第二个阶段（取帧与位移）的第 6 次，没走到后面的阶段。
+  const stages = progressStages(progress);
+  assert.equal(stages.length, 2);
+  assert.deepEqual([stages[1].ns.at(-1), stages[1].total], [6, 12]);
   assert.equal(fakes.files.size, 0);
 });
 
@@ -430,6 +467,30 @@ function expectedVisibleLines(durationMs) {
     .filter((_, index) => 100 + index * LINE_GAP >= 80);
 }
 
+test("锚点路径：不足 8 帧且没有其他告警时 status 是 ok，帧数提示仍在 warnings 里", async () => {
+  const withTitle = time => {
+    const screen = textScreen(time);
+    screen.blocks[0].lines.unshift({
+      text: "固定标题栏文字",
+      frame: { left: 40, top: 20, width: 300, height: 30 },
+    });
+    return screen;
+  };
+  installAnchorVideo(resetFakes(), withTitle);
+
+  const result = await anchorPipeline.processAnchorRecording(
+    { uri: "file:///v.mp4", duration: 3000 },
+    "generic",
+  );
+
+  assert.ok(result.stats.frameCount < 8);
+  assert.equal(result.status, "ok");
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /少于 8 帧/);
+  // 合并前小补 3：提示里多一句界面字合并了几行，status 仍然是 ok。
+  assert.match(result.warnings[0], /重复的界面字 \d+ 行只留了一份/);
+});
+
 test("锚点路径：录屏不足 2 个选中帧时直接报错，不抽帧不 OCR，但仍调用原生清理", async () => {
   const fakes = resetFakes();
   installAnchorVideo(fakes);
@@ -454,12 +515,16 @@ test("锚点路径：6 秒录屏的进度回调次数与顺序，输出不丢不
     message => progress.push(message),
   );
 
-  assert.deepEqual(progress, [
-    "M3 精确抽取 8 帧",
-    ...Array.from({ length: 8 }, (_, index) => `M3 OCR ${index + 1}/8`),
-    "M3 计算文本锚点与全局位置",
-    "M3 整理 Markdown",
+  const stages = progressStages(progress);
+  assert.deepEqual(stages.map(stage => [stage.count, stage.total]), [
+    [1, null], // 抽帧（文案里带帧数 8）
+    [8, 8], // 逐帧 OCR
+    [1, null], // 文本锚点
+    [1, null], // 整理 Markdown
   ]);
+  stages.forEach(assertCountsUp);
+  assert.match(stages[0].stage, /8 帧/);
+  assert.match(stages[1].stage, /OCR/);
   assert.equal(result.status, "ok");
   assert.deepEqual(result.warnings, []);
   assert.equal(result.stats.cumulativeShift, 7 * 300);
@@ -478,8 +543,9 @@ test("锚点路径：60 秒录屏 80 个选中帧，OCR 进度逐帧递增，全
     message => progress.push(message),
   );
 
-  const ocrProgress = progress.filter(message => message.startsWith("M3 OCR "));
-  assert.deepEqual(ocrProgress, Array.from({ length: 80 }, (_, index) => `M3 OCR ${index + 1}/80`));
+  const ocrStage = progressStages(progress).find(stage => /OCR/.test(stage.stage));
+  assert.equal(ocrStage.total, 80);
+  assertCountsUp(ocrStage);
   assert.equal(result.status, "ok");
   assert.deepEqual(result.markdown.split("\n"), expectedVisibleLines(60_000));
 });
@@ -504,7 +570,9 @@ test("锚点路径：第 3 帧 OCR 抛错时整次失败，错误信息保留原
       return true;
     },
   );
-  assert.equal(progress.at(-1), "M3 OCR 3/8");
+  const last = parseProgress(progress.at(-1));
+  assert.match(last.stage, /OCR/);
+  assert.deepEqual([last.n, last.total], [3, 8]);
   assert.equal(fakes.cleanupFramesCalls, 1);
   assert.equal(fakes.files.size, 0);
 });
@@ -530,9 +598,14 @@ test("锚点路径：所有帧都识别不到字时明确报错，而不是输�
   );
 });
 
-test("锚点路径：中间一帧识别全空时结果标成 warning，两对告警都交给调用方展示", async () => {
-  const fakes = resetFakes();
-  installAnchorVideo(fakes, (time, call) => (call === 4 ? { blocks: [] } : textScreen(time)));
+test("锚点路径：中间一帧识别全空时跳过它、前后两帧互算，结果标成 warning 并说明跳过了几帧", async () => {
+  installAnchorVideo(resetFakes(), time => textScreen(time));
+  const clean = await anchorPipeline.processAnchorRecording(
+    { uri: "file:///v.mp4", duration: 6000 },
+    "generic",
+  );
+
+  installAnchorVideo(resetFakes(), (time, call) => (call === 4 ? { blocks: [] } : textScreen(time)));
 
   const result = await anchorPipeline.processAnchorRecording(
     { uri: "file:///v.mp4", duration: 6000 },
@@ -540,44 +613,96 @@ test("锚点路径：中间一帧识别全空时结果标成 warning，两对告
   );
 
   assert.equal(result.status, "warning");
-  assert.deepEqual(result.warnings, [
-    "f_0007.jpg→f_0010.jpg: 无共同文本（锚点 0，明确无重叠）",
-    "f_0010.jpg→f_0013.jpg: 无共同文本（锚点 0，明确无重叠）",
-  ]);
-  assert.equal(result.stats.anchorPassedCount, result.stats.anchorPairCount - 2);
+  assert.equal(result.warnings.length, 1);
+  // 一条告警、指向跨过空帧的那一对，写明跳过的帧数；不再说「明确无重叠」。
+  assert.match(result.warnings[0], /f_0007\.jpg→f_0013\.jpg/);
+  assert.match(result.warnings[0], /中间有 1 帧没识别到内容/);
+  assert.match(result.warnings[0], /已跳过/);
+  assert.doesNotMatch(result.warnings[0], /明确无重叠/);
+  assert.equal(result.stats.skippedFrameCount, 1);
+  // 跨过空帧的那一次互算本身是可信的，所以测过的每一对都通过。
+  assert.equal(result.stats.anchorPassedCount, result.stats.anchorPairCount - 1);
+  // 空帧之外的内容都在，输出与没有空帧的同一段录屏一致。
+  assert.equal(result.markdown, clean.markdown);
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug F-3（拼丢，静默）：滚动区矮于 900px 时，关键帧间距 0.6×视高 超过了
-// 位移搜索能测到的最大前进量（视高 − 360），每一对关键帧都测不准，长图大段缺失且没有告警。
-// 位置：src/stitcher.js:283 pickKeyframes 的 overlap=0.6，与 src/stitcher.js:246-249
-// estimateShift 的搜索范围；单独复现见 test/stitcher-boundary.test.js 的 bug F。
-// 这里用 1000px 高、上下栏各 60px（滚动区 880px）的录屏，匀速滚 6 秒共 575px。
+// bug F-3（已修）：滚动区矮于约 900px 时，关键帧间距 0.6×视高 超过了一次性匹配的
+// 可测范围（视高 − 360），每一对关键帧都测不准，长图大段缺失且没有告警。
+// 现在 pickKeyframes 把间距收紧到可测范围之内（够高的滚动区不受影响），
+// 进管线时滚动区矮于 900px 另外告警一次。
 // ---------------------------------------------------------------------------
 
-const SHORT_VIEW_HEIGHT = 1000;
-const SHORT_VIEW_EXPECTED = SHORT_VIEW_HEIGHT - 2 * BAR + Math.round(5750 * SPEED);
-
-async function runShortView() {
+async function runStitchVideo({ regionHeight, speed = SPEED, durationMs = 6000, frameAt } = {}) {
   const fakes = resetFakes();
-  installStitchVideo(fakes, time => videoFrame(time, { height: SHORT_VIEW_HEIGHT }));
-  return pipeline.processRecording({ uri: "file:///v.mp4", duration: 6000 }, "generic");
+  const height = regionHeight + 2 * BAR;
+  installStitchVideo(fakes, frameAt ?? (time => videoFrame(time, { height, speed })));
+  return pipeline.processRecording({ uri: "file:///v.mp4", duration: durationMs }, "generic");
 }
 
-test("疑似 bug F-3（钉住现状）：滚动区 880px 时 6 秒的滚动全部丢失，长图只剩一屏且没有告警", async () => {
-  const result = await runShortView();
+function expectedStitchHeight(regionHeight, speed, durationMs = 6000) {
+  const lastFrame = fixedFpsTimes(durationMs, 4).at(-1);
+  return regionHeight + Math.round(lastFrame * speed);
+}
 
-  assert.equal(SHORT_VIEW_EXPECTED, 1455);
-  assert.equal(result.stats.keyframeCount, 3);
-  assert.equal(result.stats.height, 880);
-  assert.deepEqual(result.warnings, []);
+test("F-3：滚动区 880px 时 6 秒的滚动完整拼出，并告警滚动区偏矮", async () => {
+  const result = await runStitchVideo({ regionHeight: 880 });
+
+  assert.equal(result.stats.height, expectedStitchHeight(880, SPEED));
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /滚动区只有 880px/);
+  assert.match(result.warnings[0], /建议录屏时滑慢一点/);
+  assert.match(result.warnings[0], /（排查用：单步滑动超过约 520px 就测不准）$/);
 });
 
-test("疑似 bug F-3（期望）：滚动区 880px 时长图应包含全部 575px 滚动内容，或至少给出告警", { todo: "滚动区矮于 900px 时关键帧间距超出位移搜索范围" }, async () => {
-  const result = await runShortView();
+test("F-3 回归样例：滚动区 912 / 885 / 800px、不同滚速下长图高度都与真实滚动距离一致", async () => {
+  // 这些速度里 885px 的 0.10、0.18 和 800px 的全部，在修之前都会拼错（少几百到几千像素）。
+  const cases = [
+    [912, [0.1, 0.5, 0.9]],
+    [885, [0.1, 0.18, 0.6]],
+    [800, [0.08, 0.18, 0.3, 0.48, 0.64, 0.92]],
+  ];
+  for (const [regionHeight, speeds] of cases) {
+    for (const speed of speeds) {
+      const result = await runStitchVideo({ regionHeight, speed });
+      assert.equal(
+        result.stats.height,
+        expectedStitchHeight(regionHeight, speed),
+        `滚动区 ${regionHeight}px、速度 ${speed}px/ms`,
+      );
+      // 矮于 900px 的两档每次都告警一次（只告警滚动区偏矮，没有别的告警）。
+      assert.equal(result.warnings.length, regionHeight < 900 ? 1 : 0, `滚动区 ${regionHeight}px`);
+    }
+  }
+});
 
+function runFlingVideo(jump) {
+  // 滚动区 1080px（可测范围 720px），3 秒处一下子多滑 jump px。
+  return runStitchVideo({
+    regionHeight: 1080,
+    frameAt: time => {
+      const scroll = time * SPEED + (time >= 3000 ? jump : 0);
+      return videoFrame(time, { speed: time > 0 ? scroll / time : 0 });
+    },
+  });
+}
+
+test("F：单步猛滑超出可测范围、匹配置信度跌破 0.85 时会告警（内容丢失本身补不回来）", async () => {
+  const result = await runFlingVideo(1600);
+
+  assert.ok(result.warnings.length > 0, "猛滑之后应有告警");
+  assert.ok(result.warnings.some(warning => /滑动过快/.test(warning)), JSON.stringify(result.warnings));
   assert.ok(
-    result.stats.height === SHORT_VIEW_EXPECTED || result.warnings.length > 0,
-    `长图 ${result.stats.height}px，应为 ${SHORT_VIEW_EXPECTED}px；告警 ${JSON.stringify(result.warnings)}`,
+    result.warnings.some(warning => /^长图从上往下约 \d+% 处（第 \d+ 屏附近）.*慢一点重录/.test(warning)),
+    JSON.stringify(result.warnings),
   );
+});
+
+test("现状记录：多滑 1300px 时合成纹理混叠出置信度约 0.88 的错配，高于 0.87 的只告警线，不告警", async () => {
+  // 第三轮把「只告警、位置照用」一档加回来，线放 0.87（CC 实测：线放 0.88 以上就开始误报正常帧对）。
+  // 这张合成纹理的周期混叠在 1300px 处置信度约 0.88，在线之上，所以这一例仍静默；
+  // 1300px 在第一轮能告警，是因为那时线在 0.90。CC 的真实帧猛滑数据见 PLAN.md 残留。
+  const result = await runFlingVideo(1300);
+
+  assert.deepEqual(result.warnings, []);
 });

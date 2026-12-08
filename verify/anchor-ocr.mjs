@@ -81,7 +81,6 @@ const MERGE_DY = 62;        // 同一气泡内续行的最大行距
 const MERGE_DX = 60;        // 同一气泡内续行的最大左边界差
 const MIN_ANCHOR = 3;       // 失败自检：一对帧至少要这么多锚点
 const MIN_VOTE = 0.4;       // 失败自检：最大簇至少占这么多
-const WECHAT_TIME = /^(昨天\s*)?\d{1,2}[:：]\d{2}$/;
 const DJPEG_BIN = process.env.DJPEG_BIN ?? "djpeg";
 
 const norm = s => s.replace(/[\s，。、,.…""'']/g, "");
@@ -304,7 +303,6 @@ function renderWechat(lines) {
   // 先按气泡聚行，再判 speaker；同 gy 的 OCR 噪声不能打断真实续行。
   const groups = [];
   for (const l of lines) {
-    if (WECHAT_TIME.test(l.text.trim())) continue;
     if (!leftHit(l) && !rightHit(l)) continue;
     let cur = null;
     let bestDy = Infinity, bestDx = Infinity;
