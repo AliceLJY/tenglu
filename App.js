@@ -395,6 +395,11 @@ export default function App() {
           <View style={styles.warningBox}>
             <Text style={styles.warningTitle}>{userWarning.title}</Text>
             <Text style={styles.warningText}>{userWarning.message}</Text>
+            {(result?.warnings ?? []).map((warning, index) => (
+              <Text key={`${index}-${warning}`} style={styles.warningText}>
+                {warning}
+              </Text>
+            ))}
             <View style={styles.warningAction}>
               <Button
                 disabled={busy || exporting || !lastRun}
