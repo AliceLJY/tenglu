@@ -332,3 +332,66 @@ test("关键帧间距超出可测范围的告警列出长图里的几处位置",
   );
   assert.equal(tooFarWarning(pickKeyframes([], 100), 100), "");
 });
+
+// ---------------------------------------------------------------------------
+// 第二轮 7：F 的测试原来全是无噪声的合成纹理。这一组给每帧叠一层逐帧独立的噪声
+// （三个均匀分布相加，近似正态；amplitude 16 时标准差约 8 个灰度级），固定种子，结果可复现。
+// ---------------------------------------------------------------------------
+
+function seededRandom(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+}
+
+function noisyScreenAt(top, height, amplitude, seed) {
+  const random = seededRandom(seed);
+  const rgba = screenAt(top, height);
+  for (let p = 0; p < rgba.length; p += 4) {
+    const noise = Math.round((random() + random() + random() - 1.5) * amplitude);
+    const value = Math.max(0, Math.min(255, rgba[p] + noise));
+    rgba[p] = value;
+    rgba[p + 1] = value;
+    rgba[p + 2] = value;
+  }
+  return rgba;
+}
+
+function stitchNoisy(tops, height, amplitude) {
+  const frames = tops.map((top, index) => noisyScreenAt(top, height, amplitude, index + 1));
+  return stitch(frames, frames.map((_, index) => index), WIDTH, height);
+}
+
+test("带噪声（标准差约 4、8 个灰度级）：前进 0~可测上限照旧逐像素精确、零告警", () => {
+  for (const amplitude of [8, 16]) {
+    for (const [view, advances] of [[VIEW, [0, 25, 40]], [1080, [0, 25, 300, 720]]]) {
+      for (const advance of advances) {
+        const result = stitchNoisy([0, advance], view, amplitude);
+        const label = `amplitude=${amplitude} view=${view} advance=${advance}`;
+        assert.deepEqual(result.warnings, [], label);
+        assert.deepEqual(result.offsets, advance > 0 ? [0, advance] : [0], label);
+      }
+    }
+  }
+});
+
+test("带噪声时超出可测范围的猛滑仍跌破 0.85、保守推进并告警", () => {
+  const result = stitchNoisy([0, 1400], 1080, 16);
+
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /慢一点重录/);
+  assert.deepEqual(result.offsets, [0, Math.round(1080 * 0.95)]);
+});
+
+test("现状记录：噪声大到标准差约 12 个灰度级时，测对的位移置信度也只有约 0.79，被当成测错", () => {
+  // 置信度 = 1 − SAD /（64 × 面积）：两帧各自独立的噪声本身就贡献 SAD，噪声越大 conf 越低。
+  // 这一档会把本来对的位移换成 0.95 屏保守推进（误报 + 位置错）。CC 实测真实帧对最低 0.904，
+  // 抽帧画质降一档出现 0.883，离这里还有距离；记为残留（PLAN.md）。
+  const result = stitchNoisy([0, 300], 1080, 24);
+
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /匹配置信度仅 0\.7\d/);
+  assert.deepEqual(result.offsets, [0, Math.round(1080 * 0.95)]);
+});

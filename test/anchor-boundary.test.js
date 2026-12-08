@@ -563,3 +563,29 @@ test("锚点路径纯文本输出：空输入与单行输入不报错", () => {
   assert.equal(renderPlain([]), "");
   assert.equal(renderPlain([{ text: "只有一行", x: 0, gy: 0 }]), "只有一行");
 });
+
+// ---------------------------------------------------------------------------
+// 第二轮 7：把「少于 8 帧不删固定界面」的门槛钉在字面数字上（不引用 ANCHOR_CONFIG），
+// 改成 9 或 7 这两条都会红。
+// ---------------------------------------------------------------------------
+
+function framesWithTitle(count) {
+  const title = line("聊天标题栏文字", 20);
+  return framesOf(...Array.from({ length: count }, (_, index) => [title, ...screenAt(index * 100)]));
+}
+
+test("恰好 7 帧：疑似固定界面不删，给出「只有 7 帧，少于 8 帧」的提示", () => {
+  const result = analyzeAnchorFrames(framesWithTitle(7));
+
+  assert.ok(texts(result).includes("聊天标题栏文字"));
+  assert.equal(result.layoutWarnings.length, 1);
+  assert.match(result.layoutWarnings[0], /^只有 7 帧，少于 8 帧时分不清固定界面和正文/);
+});
+
+test("恰好 8 帧：固定界面照常删掉，不再提示帧数不足", () => {
+  const result = analyzeAnchorFrames(framesWithTitle(8));
+
+  assert.ok(!texts(result).includes("聊天标题栏文字"));
+  assert.deepEqual(result.layoutWarnings, []);
+  assert.deepEqual(texts(result), DOC);
+});
