@@ -779,3 +779,20 @@ test("测不出位移时，十行里对得上九行、八行算画面没动，�
   assert.equal(analyzeAnchorFrames(shortOnlyFramePair(3)).stillFrameCount, 0);
   assert.equal(analyzeAnchorFrames(shortOnlyFramePair(5)).stillFrameCount, 0);
 });
+
+// ---------------------------------------------------------------------------
+// 合并前小补 3：帧数提示里顺带说明「重复的界面字 N 行只留了一份」；一行没合并时不写。
+// ---------------------------------------------------------------------------
+
+test("帧数提示写明重复的界面字有几行只留了一份；没有合并时不写这一句", () => {
+  const collapsed = analyzeAnchorFrames(framesWithTitle(7));
+  assert.equal(collapsed.collapsedInterfaceLines, 6);
+  assert.equal(collapsed.layoutWarnings.length, 1);
+  assert.match(collapsed.layoutWarnings[0], /^只有 7 帧，少于 8 帧时分不清固定界面和正文/);
+  assert.match(collapsed.layoutWarnings[0], /重复的界面字 6 行只留了一份/);
+
+  const none = analyzeAnchorFrames(twoFramesSharingOneBand());
+  assert.equal(none.collapsedInterfaceLines, 0);
+  assert.equal(none.layoutWarnings.length, 1);
+  assert.doesNotMatch(none.layoutWarnings[0], /只留了一份/);
+});

@@ -866,13 +866,6 @@ function analyzeAnchorFrames(frames, options = {}) {
   const frameCountText = stillFrameCount
     ? `画面不同的只有 ${movingFrames.length} 帧（共 ${frames.length} 帧，其余 ${stillFrameCount} 帧画面没动）`
     : `只有 ${frames.length} 帧`;
-  const layoutWarnings = tooFewFrames && candidateFixedBands.size
-    ? [
-        `${frameCountText}，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
-        `疑似固定界面的 ${candidateFixedBands.size} 条横带没有删除；` +
-        "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。",
-      ]
-    : [];
   const placedResult = placeFrames(frames, candidateFixedBands, { ...options, stillFrames: still, dropBands: fixedBands });
   const isFixed = line => fixedBands.has(bandForY(line.y));
   const content = placedResult.placed.filter(
@@ -881,6 +874,15 @@ function analyzeAnchorFrames(frames, options = {}) {
   const interface_ = tooFewFrames
     ? collapseRepeatedInterfaceLines(content, candidateFixedBands, movingFrames.length)
     : { lines: content, collapsed: 0 };
+  // 这条只是提示（内容一行没少），不计入结果的 status；合并掉的界面字有几行顺带说明，没有就不写。
+  const layoutWarnings = tooFewFrames && candidateFixedBands.size
+    ? [
+        `${frameCountText}，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
+        `疑似固定界面的 ${candidateFixedBands.size} 条横带没有删除；` +
+        "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。" +
+        (interface_.collapsed ? `重复的界面字 ${interface_.collapsed} 行只留了一份。` : ""),
+      ]
+    : [];
   const deduped = dedupePlacedLineGroups(interface_.lines, placedResult.shifts);
   const anchorWarnings = checkAnchors(placedResult.shifts);
   // bug B 只告警不改逻辑：零重叠、模板相似的两帧可能被模糊救援定成假位移，

@@ -487,6 +487,8 @@ test("锚点路径：不足 8 帧且没有其他告警时 status 是 ok，帧数
   assert.equal(result.status, "ok");
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /少于 8 帧/);
+  // 合并前小补 3：提示里多一句界面字合并了几行，status 仍然是 ok。
+  assert.match(result.warnings[0], /重复的界面字 \d+ 行只留了一份/);
 });
 
 test("锚点路径：录屏不足 2 个选中帧时直接报错，不抽帧不 OCR，但仍调用原生清理", async () => {
