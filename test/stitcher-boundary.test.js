@@ -230,10 +230,10 @@ test("搜索范围外的垃圾匹配置信度低于 MATCH_CONF_MIN，且位移�
   }
 });
 
-test("现状记录：置信度落在 0.85–0.90 的错配不告警、位置照用（周期纹理混叠，和真实匹配分不开）", () => {
+test("现状记录：置信度落在 0.87 以上的错配不告警、位置照用（周期纹理混叠，和真实匹配分不开）", () => {
   // 视口 1080 时可测范围 720px；真实前进 800 超出范围，这张合成纹理约每 613px 近似重复一次，
-  // 匹配落在 187px 处、conf 约 0.88。CC 量过真实基线：正常帧对最低 0.904，画质降一档会出现
-  // 0.883、0.894，所以 0.85–0.90 不再告警（第二轮 2）。这一类错配是已知残留，记在 PLAN.md。
+  // 匹配落在 187px 处、conf 约 0.877。只告警的线是 0.87（CC 实测：正常帧对最低 0.886，
+  // 降画质后见过 0.883，线放 0.88 以上就开始误报），所以这一例静默。已知残留，记在 PLAN.md。
   const view = 1080;
   const result = stitchTops([0, 800], view);
   assert.deepEqual(result.warnings, []);
@@ -364,8 +364,9 @@ function stitchNoisy(tops, height, amplitude) {
   return stitch(frames, frames.map((_, index) => index), WIDTH, height);
 }
 
-test("带噪声（标准差约 4、8 个灰度级）：前进 0~可测上限照旧逐像素精确、零告警", () => {
-  for (const amplitude of [8, 16]) {
+test("带噪声（标准差约 4、6 个灰度级，测对时置信度约 0.93、0.89）：前进 0~可测上限照旧逐像素精确、零告警", () => {
+  // 这两档的置信度落在 CC 实测的正常真实帧对范围里（0.886–0.994）。
+  for (const amplitude of [8, 12]) {
     for (const [view, advances] of [[VIEW, [0, 25, 40]], [1080, [0, 25, 300, 720]]]) {
       for (const advance of advances) {
         const result = stitchNoisy([0, advance], view, amplitude);
@@ -385,13 +386,33 @@ test("带噪声时超出可测范围的猛滑仍跌破 0.85、保守推进并告
   assert.deepEqual(result.offsets, [0, Math.round(1080 * 0.95)]);
 });
 
+test("现状记录：噪声标准差约 8 个灰度级时，测对的位移置信度约 0.86，落进 0.85–0.87 只告警一档（位置照用）", () => {
+  // 比真实正常帧对最低的 0.886 还低，是合成噪声比真实录屏狠；位置没被改，只是多一条告警。
+  const result = stitchNoisy([0, 300], 1080, 16);
+
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /位置照用/);
+  assert.deepEqual(result.offsets, [0, 300]);
+});
+
 test("现状记录：噪声大到标准差约 12 个灰度级时，测对的位移置信度也只有约 0.79，被当成测错", () => {
   // 置信度 = 1 − SAD /（64 × 面积）：两帧各自独立的噪声本身就贡献 SAD，噪声越大 conf 越低。
-  // 这一档会把本来对的位移换成 0.95 屏保守推进（误报 + 位置错）。CC 实测真实帧对最低 0.904，
+  // 这一档会把本来对的位移换成 0.95 屏保守推进（误报 + 位置错）。CC 实测真实帧对最低 0.886，
   // 抽帧画质降一档出现 0.883，离这里还有距离；记为残留（PLAN.md）。
   const result = stitchNoisy([0, 300], 1080, 24);
 
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /匹配置信度仅 0\.7\d/);
   assert.deepEqual(result.offsets, [0, Math.round(1080 * 0.95)]);
+});
+
+test("0.85–0.87 只告警、位置照用：带轻噪声的混叠错配（conf 约 0.86）位置不改，但会告警", () => {
+  // 前进 800 超出可测范围，无噪声时混叠错配 conf 约 0.877；叠一层标准差约 4 的噪声后约 0.86，
+  // 正好落进只告警的一档。位移照用测得的 188px（错的），只多一条告警。
+  const result = stitchNoisy([0, 800], 1080, 8);
+
+  assert.deepEqual(result.offsets, [0, 188]);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /这里可能滑动过快.*这一段可能缺内容.*慢一点重录/);
+  assert.match(result.warnings[0], /（排查用：关键帧 1 与前帧匹配置信度 0\.86，在 0\.85–0\.87 之间，位置照用）$/);
 });

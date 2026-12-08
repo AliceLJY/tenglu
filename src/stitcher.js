@@ -126,15 +126,18 @@ const KEYFRAME_MARGIN = 2 * REFINE;
  *
  *   conf < PAGE_JUMP_CONF   疑似页面跳转：保守推进 0.95 屏并告警（原有行为）
  *   conf < MATCH_CONF_MIN   位移测错：同样保守推进 0.95 屏并告警
+ *   conf < MATCH_CONF_WARN  只告警、位置照用：这一档和真实匹配分不开，改位置风险更大
  *
  * MATCH_CONF_MIN = 0.85 是 PLAN.md 原文的数（「conf 在翻车时会掉到 0.85 以下」，
- * 那张表里翻车是 0.69–0.78）。CC 用两段真实基线量过：可测范围内测对的 2539 个真实帧对
- * 0 个低于 0.85，但有 13 个低于 0.90（小红书，最低 0.904；抽帧画质降一档还会出现 0.883、0.894）。
- * 所以不设「0.85–0.90 只告警」那一档：它在真实录屏上是误报，又不改输出。
- * 合成周期纹理在这一档的混叠错配（0.85–0.88）因此不告警，记为残留（PLAN.md）。
+ * 那张表里翻车是 0.69–0.78）。
+ * MATCH_CONF_WARN = 0.87 来自 CC 在两段真实基线上的实测：2539 个测对的真实帧对里，
+ * 线放 0.87、0.88 误报都是 0，0.89 误报 6 个，0.90 误报 13 个；正常帧对最低 0.886，
+ * 降画质后见过 0.883，0.87 还有余量。真实单步猛滑上，这一档让小红书静默从 40 例压到 21 例、
+ * 微信从 9 例压回 5 例（第二轮去掉它是错的，第三轮加回来，线从 0.90 降到 0.87）。
  */
 const PAGE_JUMP_CONF = 0.5;
 const MATCH_CONF_MIN = 0.85;
+const MATCH_CONF_WARN = 0.87;
 
 function downsample(g, w, h) {
   const width = (w / DS) | 0;
@@ -351,6 +354,12 @@ function longImageSpot(y, totalHeight, viewH) {
 
 /** 拼接路径低置信度接缝的告警：先说哪一段、可能怎样、怎么办，数字放括号里留给排查。 */
 function lowConfidenceWarning({ keyframe, conf, seam }, totalHeight, viewH) {
+  if (conf >= MATCH_CONF_MIN) {
+    return `${longImageSpot(seam, totalHeight, viewH)}，这里可能滑动过快，前后两帧对得不太准，` +
+      "这一段可能缺内容，也可能有一小段重复。建议这一段慢一点重录。" +
+      `（排查用：关键帧 ${keyframe} 与前帧匹配置信度 ${conf.toFixed(2)}，` +
+      `在 ${MATCH_CONF_MIN}–${MATCH_CONF_WARN} 之间，位置照用）`;
+  }
   const pageJump = conf < PAGE_JUMP_CONF;
   const what = pageJump
     ? "，画面整个换了（像是切到了另一页），前后两段接不上，可能缺了一段，也可能重复了一段。" +
@@ -415,6 +424,11 @@ function stitch(frames, keep, w, viewH) {
       // 长图总高要等全部贴完才知道，告警先记下接缝位置，最后再写成人话。
       lowConfidence.push({ keyframe: i, conf, seam: off[off.length - 1] });
       continue;
+    }
+    if (conf < MATCH_CONF_WARN) {
+      // 0.85–0.87：可能测错（猛滑时搜索范围外的混叠），但也可能是对的；不改位置，只告警。
+      // 接缝记在这一帧会贴的位置；回弹（dy <= 0）跳过不贴时记在上一帧的位置。
+      lowConfidence.push({ keyframe: i, conf, seam: off[off.length - 1] + Math.max(0, dy) });
     }
     if (dy <= 0) { skipped++; continue; }
     placedIdx.push(i);
@@ -560,6 +574,7 @@ function dedupeLines(lines, opts = {}) {
 
 module.exports = {
   MATCH_CONF_MIN,
+  MATCH_CONF_WARN,
   PRESETS,
   cropRows,
   dedupeLines,
