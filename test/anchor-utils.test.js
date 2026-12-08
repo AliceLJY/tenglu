@@ -328,10 +328,11 @@ test("full analysis keeps compact frame indexes across a reliable shift", () => 
 
   assert.equal(result.shifts[0].shift, 100);
   assert.equal(result.anchorWarnings.length, 0);
-  // bug C 修复后预期变化：只有 2 帧，不足 fixedMinFrames，「固定标题」不再删除
-  // （两帧各留一份，位置不同所以不合并），改为告警。原断言是 uniqueLines 3 条。
+  // bug C 修复后预期变化：只有 2 帧，不足 fixedMinFrames，「固定标题」不再删除，改为告警。
+  // 原断言是 uniqueLines 3 条。第二轮时两帧各留一份（断言 2 条）；第三轮 4 起，
+  // 屏幕纵坐标和文字都相同、在两个滚动位置重复出现的界面字只留一份（断言 1 条，main 上是 0 条）。
   assert.equal(result.uniqueLines.filter(item => item.text !== "固定标题").length, 3);
-  assert.equal(result.uniqueLines.filter(item => item.text === "固定标题").length, 2);
+  assert.equal(result.uniqueLines.filter(item => item.text === "固定标题").length, 1);
   assert.equal(result.layoutWarnings.length, 1);
 });
 

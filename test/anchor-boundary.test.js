@@ -647,3 +647,60 @@ test("恰好 8 帧：固定界面照常删掉，不再提示帧数不足", () =>
   assert.deepEqual(result.layoutWarnings, []);
   assert.deepEqual(texts(result), DOC);
 });
+
+// ---------------------------------------------------------------------------
+// 第三轮 4：画面不同的帧不足 8 帧但总帧数很多（6 个位置各停 4 帧共 24 帧）时，
+// 固定界面不删，标题栏、状态栏、输入框的字在每个滚动位置各出现一次。
+// 屏幕纵坐标和文字都相同、在多个滚动位置重复出现的行只留一份；真重复发的消息纵坐标不同，不合并。
+// ---------------------------------------------------------------------------
+
+const UI_LINES = [
+  line("聊天标题栏文字", 20),
+  line("12:30", 2, 40, 60, 16),
+  line("发送消息输入框", 1170),
+];
+
+/** 和 screenAt 一样，但可视区到 1150 为止，给底部输入框留位置；doc 可换。 */
+function chatScreenAt(top, doc = DOC) {
+  const lines = [];
+  doc.forEach((text, index) => {
+    const y = 100 + index * 55 - top;
+    if (y >= 80 && y < 1150) lines.push(line(text, y));
+  });
+  return lines;
+}
+
+function sixPositionsHeldFourFrames(doc = DOC) {
+  const tops = [0, 150, 300, 450, 600, 750].flatMap(top => [top, top, top, top]);
+  return framesOf(...tops.map(top => [...UI_LINES, ...chatScreenAt(top, doc)]));
+}
+
+test("6 个位置各停 4 帧共 24 帧：界面字各只留一份，正文完整、顺序不变（第三轮 4）", () => {
+  const result = analyzeAnchorFrames(sixPositionsHeldFourFrames());
+  const out = texts(result);
+
+  assert.equal(result.stillFrameCount, 18);
+  assert.equal(result.layoutWarnings.length, 1);
+  assert.match(result.layoutWarnings[0], /^画面不同的只有 6 帧（共 24 帧/);
+  for (const text of UI_LINES.map(item => item.text)) {
+    assert.equal(out.filter(item => item === text).length, 1, text);
+  }
+  assert.deepEqual(out.filter(text => DOC.includes(text)), DOC);
+});
+
+test("聊天里真的重复发的同一句话不会被当成界面字合并（第三轮 4）", () => {
+  const doc = DOC.map((text, index) => (index === 3 || index === 9 ? "好的收到了谢谢" : text));
+  const result = analyzeAnchorFrames(sixPositionsHeldFourFrames(doc));
+  const out = texts(result);
+
+  assert.equal(out.filter(text => text === "好的收到了谢谢").length, 2);
+  assert.deepEqual(out.filter(text => doc.includes(text)), doc);
+  assert.equal(out.filter(text => text === "聊天标题栏文字").length, 1);
+});
+
+test("逐帧滚动的 7 帧：标题栏在 7 个位置各出现一次，只留一份，正文不变（第三轮 4）", () => {
+  const result = analyzeAnchorFrames(framesWithTitle(7));
+  assert.equal(result.collapsedInterfaceLines, 6);
+  assert.equal(texts(result).filter(text => text === "聊天标题栏文字").length, 1);
+  assert.deepEqual(texts(result).filter(text => DOC.includes(text)), DOC);
+});

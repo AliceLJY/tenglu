@@ -814,6 +814,37 @@ function dedupePlacedLines(lines, shifts, options = {}) {
   return dedupePlacedLineGroups(lines, shifts, options).lines;
 }
 
+/**
+ * 帧数不足、固定界面不删的时候（第三轮 4）：标题栏、状态栏、输入框这类字在每个滚动位置都出现一次，
+ * 停在几个位置就重复几行（6 个位置各停 4 帧，重复十几行；main 上按固定界面删掉是 0 行）。
+ * 一行算界面字要同时满足：落在疑似固定带上；同样的文字在屏幕上的纵坐标相同（差不超过几个像素）；
+ * 在至少两个不同的滚动位置出现。这样的行只留最上面一份，其余行为不变。
+ * 聊天里真的重复发的同一句话，在同一帧里纵坐标不同，滚动后屏幕纵坐标也跟着变，不会被合并。
+ */
+function collapseRepeatedInterfaceLines(lines, candidateFixedBands) {
+  const groups = [];
+  for (const line of lines) {
+    if (!candidateFixedBands.has(bandForY(line.y))) continue;
+    const key = normalizeText(line.text);
+    const group = groups.find(item =>
+      item.key === key && Math.abs(item.y - line.y) <= STILL_POSITION_TOLERANCE
+    );
+    if (group) group.lines.push(line);
+    else groups.push({ key, y: line.y, lines: [line] });
+  }
+  const drop = new Set();
+  for (const group of groups) {
+    const positions = [];
+    for (const line of group.lines) {
+      if (!positions.some(gy => Math.abs(gy - line.gy) <= STILL_POSITION_TOLERANCE)) positions.push(line.gy);
+    }
+    if (positions.length < 2) continue;
+    const ordered = [...group.lines].sort((a, b) => a.gy - b.gy || a.frameIndex - b.frameIndex);
+    for (const line of ordered.slice(1)) drop.add(line);
+  }
+  return { lines: lines.filter(line => !drop.has(line)), collapsed: drop.size };
+}
+
 function analyzeAnchorFrames(frames, options = {}) {
   if (!Array.isArray(frames) || frames.length < 2) {
     throw new RangeError("文本锚点路径至少需要 2 帧");
@@ -842,7 +873,10 @@ function analyzeAnchorFrames(frames, options = {}) {
   const content = placedResult.placed.filter(
     line => !isFixed(line) && normalizeText(line.text),
   );
-  const deduped = dedupePlacedLineGroups(content, placedResult.shifts);
+  const interface_ = tooFewFrames
+    ? collapseRepeatedInterfaceLines(content, candidateFixedBands)
+    : { lines: content, collapsed: 0 };
+  const deduped = dedupePlacedLineGroups(interface_.lines, placedResult.shifts);
   const anchorWarnings = checkAnchors(placedResult.shifts);
   // bug B 只告警不改逻辑：零重叠、模板相似的两帧可能被模糊救援定成假位移，
   // 去重随之把对面帧的行当重影删掉。随机评论区形状 2 万次未触发，所以不改去重，
@@ -859,6 +893,7 @@ function analyzeAnchorFrames(frames, options = {}) {
     candidateFixedBands,
     layoutWarnings,
     stillFrameCount,
+    collapsedInterfaceLines: interface_.collapsed,
     contentLineCount: content.length,
     uniqueLines: deduped.lines,
     dedupeStats: deduped.stats,
