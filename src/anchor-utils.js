@@ -106,25 +106,52 @@ function findFixedBands(frames) {
   return fixed;
 }
 
+/*
+ * 「画面没动」的判据（第三轮 2）。第二轮要求相邻两帧每行文字和坐标全等，真实识别结果上几乎不触发：
+ * CC 在两段基线里数过，像素上没动的 79 对相邻帧只认出 4 对（同一画面两次识别会差一两个字、
+ * 框会抖一两个像素）。现在改成：测得位移为 0，且两帧里大多数行能一一对上。
+ *   STILL_LINE_RATIO        对上的行占两帧里行数较多那一帧的比例下限。八成：留出一两行识别抖动
+ *                           （漏一行、多一行碎字）的余地，又不会把只有标题栏、状态栏对得上的滚动帧算成没动
+ *                           （滚动时对得上的只有固定界面那几行，远不到八成）。
+ *   STILL_POSITION_TOLERANCE 对上的两行纵、横坐标最多差几个像素。4px：OCR 框在同一画面上的抖动是一两个像素，
+ *                           真滚动哪怕最慢一帧也有十几像素以上；和锚点聚类的 shiftTolerance（3px）同一量级。
+ *   STILL_TEXT_SIMILARITY   两行文字算「对得上」的相似度下限。0.8：十个字差两个字仍算同一行，
+ *                           和去重里认同一文本变体的 dedupeVariantSimilarity 一致。
+ */
+const STILL_LINE_RATIO = 0.8;
+const STILL_POSITION_TOLERANCE = 4;
+const STILL_TEXT_SIMILARITY = 0.8;
+
 /**
- * 和前一帧一模一样的帧（画面没动：每行文字相同、位置差不超过 shiftTolerance）。
+ * 画面没动的帧：和前一帧测得位移为 0，且大多数行文字对得上、坐标差在几个像素内。
  * 停着不动的帧会让每一条正文都「每帧同一位置」，统计固定界面时会被当成标题栏删掉，
  * 所以统计固定带只看画面不同的帧。没有字的帧不算没动，它归「没识别到内容」。
  */
 function stillFrameFlags(frames) {
-  const signature = frame => frame.lines
-    .filter(line => normalizeText(line.text))
-    .map(line => ({ key: normalizeText(line.text), x: line.x, y: line.y }))
-    .sort((a, b) => a.y - b.y || a.x - b.x);
-  const signatures = frames.map(signature);
-  return signatures.map((current, index) => {
+  const textLines = frame => frame.lines
+    .map(line => ({ ...line, key: normalizeText(line.text) }))
+    .filter(line => line.key);
+  const lines = frames.map(textLines);
+  return lines.map((current, index) => {
     if (index === 0 || !current.length) return false;
-    const previous = signatures[index - 1];
-    return previous.length === current.length && current.every((line, at) =>
-      line.key === previous[at].key &&
-      Math.abs(line.y - previous[at].y) <= ANCHOR_CONFIG.shiftTolerance &&
-      Math.abs(line.x - previous[at].x) <= ANCHOR_CONFIG.shiftTolerance
-    );
+    const previous = lines[index - 1];
+    if (!previous.length) return false;
+    const measured = estimateShift(frames[index - 1].lines, frames[index].lines, new Set());
+    if (measured.total > 0 && Math.abs(measured.shift) > STILL_POSITION_TOLERANCE) return false;
+    const used = new Set();
+    let matched = 0;
+    for (const line of current) {
+      const partner = previous.findIndex((other, at) =>
+        !used.has(at) &&
+        Math.abs(other.y - line.y) <= STILL_POSITION_TOLERANCE &&
+        Math.abs(other.x - line.x) <= STILL_POSITION_TOLERANCE &&
+        (other.key === line.key || textSimilarity(other.key, line.key) >= STILL_TEXT_SIMILARITY)
+      );
+      if (partner < 0) continue;
+      used.add(partner);
+      matched += 1;
+    }
+    return matched / Math.max(current.length, previous.length) >= STILL_LINE_RATIO;
   });
 }
 
@@ -506,6 +533,9 @@ function placeFrames(frames, fixedBands, options = {}) {
       fixedBands,
       options,
     );
+    // 判成「画面没动」的帧，位移就按 0 记：识别框一两个像素的抖动会让投票落在 ±2，
+    // 停十几帧就累积成十几像素的漂移，后面的帧整体错位、去重合不上而重复输出。
+    if (options.stillFrames?.[index] && reference === index - 1) estimate.shift = 0;
     const skippedBetween = index - reference - 1;
     const interpolate = isReliableEstimate(estimate);
     let skippedLines = 0;
@@ -804,7 +834,7 @@ function analyzeAnchorFrames(frames, options = {}) {
         "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。",
       ]
     : [];
-  const placedResult = placeFrames(frames, candidateFixedBands, options);
+  const placedResult = placeFrames(frames, candidateFixedBands, { ...options, stillFrames: still });
   const isFixed = line => fixedBands.has(bandForY(line.y));
   const content = placedResult.placed.filter(
     line => !isFixed(line) && normalizeText(line.text),

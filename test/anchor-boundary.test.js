@@ -311,6 +311,37 @@ test("10 帧里 8 帧停着不动：不报「没识别到内容」，正文一�
   assert.deepEqual(result.anchorWarnings, []);
 });
 
+// 第三轮 2：同一画面两次识别会差一两个字、框抖一两个像素，也要认成「画面没动」。
+function jittered(lines, seed) {
+  return lines.map((item, index) => {
+    const wobble = ((index + seed) % 3) - 1;          // -1、0、1 像素轮换
+    const text = index % 7 === seed % 7               // 每帧挑几行，错一两个字
+      ? item.text.replace("消息", "消忌").replace("足够", "是够")
+      : item.text;
+    return { ...item, text, x: item.x + wobble, y: item.y + 2 * wobble };
+  });
+}
+
+test("同一画面两次识别有一两个字不同、坐标差一两个像素时，仍判为画面没动", () => {
+  const still = Array.from({ length: 7 }, (_, seed) => jittered(screenAt(0), seed));
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), ...still, screenAt(400), screenAt(800)));
+
+  assert.equal(result.stillFrameCount, 7);
+  assert.equal(result.skippedFrameCount, 0);
+  // 停着的几帧位移按 0 记，抖动不累积成漂移；一两个字的识别差异由多帧共识去掉。
+  assert.deepEqual(texts(result), DOC);
+  assert.doesNotMatch(result.anchorWarnings.map(warning => warning.reasons.join("")).join(""), /没识别到内容/);
+});
+
+test("慢慢滑（每帧 15px）不算画面没动；只有标题栏对得上的滚动帧也不算", () => {
+  const title = line("聊天标题栏文字", 20);
+  const slow = analyzeAnchorFrames(framesOf(...[0, 15, 30, 45].map(screenAt)));
+  const withTitle = analyzeAnchorFrames(framesOf(...[0, 300, 600].map(top => [title, ...screenAt(top)])));
+
+  assert.equal(slow.stillFrameCount, 0);
+  assert.equal(withTitle.stillFrameCount, 0);
+});
+
 test("整段录屏都停着不动：输出这一屏的全部正文，不当成固定界面", () => {
   const result = analyzeAnchorFrames(framesOf(screenAt(0), screenAt(0), screenAt(0)));
 
