@@ -15,6 +15,7 @@ const {
   prepareFrameCoarseGray,
   stitch,
   toGray,
+  tooFarWarning,
 } = require("./stitcher");
 const {
   formatPlainMarkdown,
@@ -226,8 +227,10 @@ export async function processRecording(asset, app = "wechat", onProgress) {
     }
     const viewHeight = region.bottom - region.top;
     const viewWarning = viewHeight < MIN_RELIABLE_VIEW_HEIGHT
-      ? `滚动区只有 ${viewHeight}px（矮于 ${MIN_RELIABLE_VIEW_HEIGHT}px，常见于 480P 录屏、半屏评论弹层、分屏），` +
-        `单步滑动超过约 ${Math.max(0, maxMeasurableAdvance(viewHeight))}px 就测不准，快速滑过的段落可能缺失。`
+      ? `这段录屏的滚动区只有 ${viewHeight}px 高（矮于 ${MIN_RELIABLE_VIEW_HEIGHT}px，常见于 480P 录屏、` +
+        "半屏评论弹层、分屏），滑得快的地方前后帧容易对不上，长图里可能缺内容。" +
+        "建议录屏时滑慢一点；能全屏、用更高分辨率录就更好。" +
+        `（排查用：单步滑动超过约 ${Math.max(0, maxMeasurableAdvance(viewHeight))}px 就测不准）`
       : "";
     timings.prescan = elapsed(phaseStarted);
 
@@ -372,11 +375,7 @@ export async function processRecording(asset, app = "wechat", onProgress) {
 
     timings.total = elapsed(totalStarted);
     const warnings = [...(stitched.warnings || [])];
-    if (keyframes.tooFar) {
-      warnings.unshift(
-        `${keyframes.tooFar} 处滑动过快、相邻关键帧间距超出位移可测范围，该段内容可能缺失。`,
-      );
-    }
+    if (keyframes.tooFar) warnings.unshift(tooFarWarning(keyframes, viewHeight));
     if (viewWarning) warnings.unshift(viewWarning);
 
     return {

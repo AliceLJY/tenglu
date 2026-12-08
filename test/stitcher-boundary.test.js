@@ -14,6 +14,7 @@ const {
   pickKeyframes,
   stitch,
   toGray,
+  tooFarWarning,
 } = require("../src/stitcher");
 
 const WIDTH = 32;
@@ -115,15 +116,21 @@ test("只有一帧关键帧时原样输出，不报错也不告警", () => {
 });
 
 test("pickKeyframes：空位移、全零位移、单步超过一屏三种边界", () => {
-  assert.deepEqual(pickKeyframes([], 100), { keep: [0], dropped: 0, tooFar: 0 });
+  assert.deepEqual(pickKeyframes([], 100), { keep: [0], dropped: 0, tooFar: 0, tooFarAt: [], totalAdvance: 0 });
 
   // 一直没滚：只留首尾两帧，不会因为没位移而一帧不选。
   const still = Array.from({ length: 5 }, () => ({ dy: 0, conf: 1 }));
-  assert.deepEqual(pickKeyframes(still, 100), { keep: [0, 5], dropped: 0, tooFar: 0 });
+  assert.deepEqual(
+    pickKeyframes(still, 100),
+    { keep: [0, 5], dropped: 0, tooFar: 0, tooFarAt: [], totalAdvance: 0 },
+  );
 
   // 每一步都超过一屏：每个关键帧之间都没有重叠，必须如实计数。
   const fling = [{ dy: 150, conf: 1 }, { dy: 150, conf: 1 }];
-  assert.deepEqual(pickKeyframes(fling, 100), { keep: [0, 1, 2], dropped: 0, tooFar: 2 });
+  assert.deepEqual(
+    pickKeyframes(fling, 100),
+    { keep: [0, 1, 2], dropped: 0, tooFar: 2, tooFarAt: [150, 300], totalAdvance: 300 },
+  );
 });
 
 // 现状记录：粗搜置信度受 DS=4 量化影响，正常小步也只有 0.7–0.9，当不了门槛（见 bug F 说明），
@@ -138,7 +145,7 @@ test("现状记录：pickKeyframes 不看 conf，低置信的位移和高置信�
 test("pickKeyframes：只有回弹的录屏只保留第一帧", () => {
   assert.deepEqual(
     pickKeyframes([{ dy: -5, conf: 1 }, { dy: -3, conf: 1 }], 100),
-    { keep: [0], dropped: 2, tooFar: 0 },
+    { keep: [0], dropped: 2, tooFar: 0, tooFarAt: [], totalAdvance: 0 },
   );
 });
 
@@ -287,4 +294,41 @@ test("pickKeyframes：单步超出可测范围（视高 − 360）即计入 tooF
   const view = 1368;
   const steps = [{ dy: 30, conf: 1 }, { dy: maxMeasurableAdvance(view) + 50, conf: 1 }, { dy: 30, conf: 1 }];
   assert.equal(pickKeyframes(steps, view).tooFar, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 第二轮 5：拼接路径的告警写成人能看懂的话：长图大约哪一段、可能缺了还是重了、建议怎么办，
+// 置信度数字放在括号里留给排查。
+// ---------------------------------------------------------------------------
+
+test("低置信度接缝的告警说清长图哪一段、可能缺或重、建议慢一点重录，数字放括号里", () => {
+  // 视口 1080、真实前进 1400：接缝贴在 1026px，长图共 2106px，约 49%，第 1 屏附近。
+  const [warning] = stitchTops([0, 1400], 1080).warnings;
+
+  assert.match(warning, /^长图从上往下约 49% 处（第 1 屏附近），这里滑动过快/);
+  assert.match(warning, /可能缺了一段，也可能重复了一段/);
+  assert.match(warning, /建议这一段慢一点重录/);
+  assert.match(warning, /（排查用：关键帧 1 与前帧匹配置信度仅 0\.76，低于 0\.85，已按 0\.95 屏保守推进）$/);
+});
+
+test("疑似页面跳转的告警单独说「画面整个换了」，并提示没切页面就慢一点重录", () => {
+  const blank = new Uint8Array(WIDTH * VIEW * 4).fill(255);
+  const result = stitch([screenAt(0), blank], [0, 1], WIDTH, VIEW);
+
+  assert.match(result.warnings[0], /画面整个换了/);
+  assert.match(result.warnings[0], /如果录屏时没有切换页面，建议这一段慢一点重录/);
+  assert.match(result.warnings[0], /疑似页面跳转/);
+});
+
+test("关键帧间距超出可测范围的告警列出长图里的几处位置", () => {
+  const keyframes = pickKeyframes([{ dy: 150, conf: 1 }, { dy: 150, conf: 1 }], 100);
+  const warning = tooFarWarning(keyframes, 100);
+
+  assert.equal(
+    warning,
+    "长图从上往下约 38%（第 2 屏附近）、约 75%（第 4 屏附近）处滑动过快，" +
+      "前后两帧隔得太远、对不齐，这几处可能缺了一段。建议这几段慢一点重录。" +
+      "（排查用：相邻关键帧间距超出位移可测范围，共 2 处）",
+  );
+  assert.equal(tooFarWarning(pickKeyframes([], 100), 100), "");
 });

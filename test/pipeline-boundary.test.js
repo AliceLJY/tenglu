@@ -649,6 +649,8 @@ test("F-3：滚动区 880px 时 6 秒的滚动完整拼出，并告警滚动区�
   assert.equal(result.stats.height, expectedStitchHeight(880, SPEED));
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /滚动区只有 880px/);
+  assert.match(result.warnings[0], /建议录屏时滑慢一点/);
+  assert.match(result.warnings[0], /（排查用：单步滑动超过约 520px 就测不准）$/);
 });
 
 test("F-3 回归样例：滚动区 912 / 885 / 800px、不同滚速下长图高度都与真实滚动距离一致", async () => {
@@ -688,6 +690,10 @@ test("F：单步猛滑超出可测范围、匹配置信度跌破 0.85 时会告�
 
   assert.ok(result.warnings.length > 0, "猛滑之后应有告警");
   assert.ok(result.warnings.some(warning => /滑动过快/.test(warning)), JSON.stringify(result.warnings));
+  assert.ok(
+    result.warnings.some(warning => /^长图从上往下约 \d+% 处（第 \d+ 屏附近）.*慢一点重录/.test(warning)),
+    JSON.stringify(result.warnings),
+  );
 });
 
 test("现状记录：多滑 1300px 时合成纹理混叠出 0.85–0.90 的错配，去掉那一档后不再告警", async () => {

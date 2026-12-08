@@ -318,6 +318,7 @@ function pickKeyframes(shifts, viewH, overlap = 0.6) {
 
   const keep = [0];
   let last = 0, tooFar = 0;
+  const tooFarAt = [];                          // 超出可测范围的那几处，按逐帧累积位移记位置
   for (let k = 1; k < cum.length; k++) {
     if (cum[k] - cum[last] > spacing) {
       let cand = k - 1 > last ? k - 1 : k;
@@ -325,14 +326,55 @@ function pickKeyframes(shifts, viewH, overlap = 0.6) {
       if (cand <= last) cand = rebound.has(k) ? prevSolid(k) : k;
       if (cand <= last) continue;               // 附近全是回弹，等下一个
       // 超出可测范围（不只是「没有重叠」）就测不准，如实计数。
-      if (cum[cand] - cum[last] > unreachable) tooFar++;
+      if (cum[cand] - cum[last] > unreachable) {
+        tooFar++;
+        tooFarAt.push(cum[cand]);
+      }
       keep.push(cand);
       last = cand;
     }
   }
   const tail = prevSolid(cum.length - 1);       // 末尾也取最后一个非回弹帧
   if (tail > keep[keep.length - 1]) keep.push(tail);
-  return { keep, dropped: rebound.size, tooFar };
+  return { keep, dropped: rebound.size, tooFar, tooFarAt, totalAdvance: acc };
+}
+
+/**
+ * 长图里大约哪一段：从上往下的百分比，加上按滚动区高度数的第几屏。
+ * 给用户找位置用，不追求精确。
+ */
+function longImageSpot(y, totalHeight, viewH) {
+  const percent = Math.min(100, Math.max(0, Math.round((y / Math.max(totalHeight, 1)) * 100)));
+  const screen = Math.floor(Math.max(0, y) / Math.max(viewH, 1)) + 1;
+  return `长图从上往下约 ${percent}% 处（第 ${screen} 屏附近）`;
+}
+
+/** 拼接路径低置信度接缝的告警：先说哪一段、可能怎样、怎么办，数字放括号里留给排查。 */
+function lowConfidenceWarning({ keyframe, conf, seam }, totalHeight, viewH) {
+  const pageJump = conf < PAGE_JUMP_CONF;
+  const what = pageJump
+    ? "，画面整个换了（像是切到了另一页），前后两段接不上，可能缺了一段，也可能重复了一段。" +
+      "如果录屏时没有切换页面，建议这一段慢一点重录。"
+    : "，这里滑动过快，前后两帧对不上，可能缺了一段，也可能重复了一段。建议这一段慢一点重录。";
+  return `${longImageSpot(seam, totalHeight, viewH)}${what}` +
+    `（排查用：关键帧 ${keyframe} 与前帧匹配置信度仅 ${conf.toFixed(2)}` +
+    `${pageJump ? "，疑似页面跳转" : `，低于 ${MATCH_CONF_MIN}`}，已按 0.95 屏保守推进）`;
+}
+
+/**
+ * 选关键帧时发现的「相邻关键帧间距超出可测范围」：说清在长图的哪几处、可能缺了什么、怎么办。
+ * 位置用逐帧累积位移估，和长图实际高度只差几个像素到几十像素，够用户找到那一段。
+ */
+function tooFarWarning(keyframes, viewH) {
+  if (!keyframes.tooFar) return "";
+  const total = (keyframes.totalAdvance ?? 0) + viewH;
+  const spots = (keyframes.tooFarAt ?? []).map(y => {
+    const percent = Math.min(100, Math.max(0, Math.round((y / Math.max(total, 1)) * 100)));
+    return `约 ${percent}%（第 ${Math.floor(Math.max(0, y) / Math.max(viewH, 1)) + 1} 屏附近）`;
+  });
+  return `长图从上往下${spots.length ? spots.join("、") : "有几"}处滑动过快，` +
+    "前后两帧隔得太远、对不齐，这几处可能缺了一段。建议这几段慢一点重录。" +
+    `（排查用：相邻关键帧间距超出位移可测范围，共 ${keyframes.tooFar} 处）`;
 }
 
 /**
@@ -349,7 +391,7 @@ function stitch(frames, keep, w, viewH) {
   const placedIdx = [0];                        // keep 内下标
   const off = [0];
   let skipped = 0;
-  const warnings = [];
+  const lowConfidence = [];
   for (let i = 1; i < grays.length; i++) {
     const ref = placedIdx[placedIdx.length - 1];
     const { dy, conf } = estimateShift(grays[ref], grays[i], w, viewH);
@@ -368,12 +410,10 @@ function stitch(frames, keep, w, viewH) {
       // conf 在 0.5–0.85 之间：不像页面跳转那样整屏换掉，但位移已经测错——典型是两关键帧之间
       // 的前进量超出了可测范围（单步猛滑、滚动区太矮），搜索范围里没有正确答案。
       // 以前这一档被当成正常匹配直接用（或当回弹跳过），零告警；现在走同一条保守退路。
-      const reason = conf < PAGE_JUMP_CONF
-        ? "疑似页面跳转"
-        : `低于 ${MATCH_CONF_MIN}，位移可能测错：滑动过快或画面突变`;
-      warnings.push(`关键帧 ${i} 与前帧匹配置信度仅 ${conf.toFixed(2)}（${reason}），按 0.95 屏保守推进`);
       placedIdx.push(i);
       off.push(off[off.length - 1] + Math.round(viewH * 0.95));
+      // 长图总高要等全部贴完才知道，告警先记下接缝位置，最后再写成人话。
+      lowConfidence.push({ keyframe: i, conf, seam: off[off.length - 1] });
       continue;
     }
     if (dy <= 0) { skipped++; continue; }
@@ -381,6 +421,7 @@ function stitch(frames, keep, w, viewH) {
     off.push(off[off.length - 1] + dy);
   }
   const H = off[off.length - 1] + viewH;
+  const warnings = lowConfidence.map(item => lowConfidenceWarning(item, H, viewH));
   const canvas = new Uint8Array(w * H * 4);
   placedIdx.forEach((pi, j) => canvas.set(frames[keep[pi]], off[j] * w * 4));
   return { canvas, width: w, height: H, offsets: off, skipped, warnings };
@@ -528,12 +569,14 @@ module.exports = {
   estimateShiftCoarse,
   estimateShiftCoarsePrepared,
   graphemeLength,
+  longImageSpot,
   maxMeasurableAdvance,
   pickKeyframes,
   prepareCoarseGray,
   prepareFrameCoarseGray,
   stitch,
   toGray,
+  tooFarWarning,
 };
 
 /**
