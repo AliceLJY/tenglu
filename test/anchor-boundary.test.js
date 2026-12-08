@@ -297,6 +297,45 @@ test("连续两帧只有极短碎字也算没内容，一并跳过", () => {
 });
 
 // ---------------------------------------------------------------------------
+// 第二轮 4：「画面没动」和「没识别到文字」分开判断。停着不动的帧以前被统计成固定界面
+// （每条正文都「每帧同一位置」），于是整屏正文被当成标题栏：要么删掉，要么报成「没识别到内容」。
+// ---------------------------------------------------------------------------
+
+test("10 帧里 8 帧停着不动：不报「没识别到内容」，正文一行不少", () => {
+  const tops = [0, 0, 0, 0, 0, 0, 0, 0, 400, 800];
+  const result = analyzeAnchorFrames(framesOf(...tops.map(screenAt)));
+
+  assert.deepEqual(texts(result), DOC);
+  assert.equal(result.skippedFrameCount, 0);
+  assert.equal(result.stillFrameCount, 7);
+  assert.deepEqual(result.anchorWarnings, []);
+});
+
+test("整段录屏都停着不动：输出这一屏的全部正文，不当成固定界面", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), screenAt(0), screenAt(0)));
+
+  assert.deepEqual(texts(result), DOC.slice(0, 20));
+  assert.deepEqual(result.anchorWarnings, []);
+});
+
+test("帧数不足的提示把「画面没动」的帧单独说出来", () => {
+  const title = line("聊天标题栏文字", 20);
+  const tops = [0, 0, 0, 200, 400, 600, 800, 1000];
+  const result = analyzeAnchorFrames(framesOf(...tops.map(top => [title, ...screenAt(top)])));
+
+  assert.match(result.layoutWarnings[0], /画面不同的只有 6 帧（共 8 帧，其余 2 帧画面没动）/);
+  assert.doesNotMatch(result.anchorWarnings.map(warning => warning.reasons.join("")).join(""), /没识别到内容/);
+});
+
+test("全部帧都没识别到文字时，告警里的帧名从第一帧到最后一帧", () => {
+  const result = analyzeAnchorFrames(framesOf([], [], []));
+
+  assert.equal(result.anchorWarnings.length, 1);
+  assert.equal(result.anchorWarnings[0].pair, "f0…f2");
+  assert.match(result.anchorWarnings[0].reasons.join(""), /全部有 3 帧没识别到内容/);
+});
+
+// ---------------------------------------------------------------------------
 // 第二轮 3：被跳过的空帧或碎字帧里，它自己带的短消息（「好的」「嗯嗯」）不能整帧丢掉。
 // 前后互算可信时按位移中点（多帧等分）放；放不准（开头、末尾、互算不可信）就放在跳过处并写明位置是估的。
 // ---------------------------------------------------------------------------

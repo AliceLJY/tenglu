@@ -106,6 +106,28 @@ function findFixedBands(frames) {
   return fixed;
 }
 
+/**
+ * 和前一帧一模一样的帧（画面没动：每行文字相同、位置差不超过 shiftTolerance）。
+ * 停着不动的帧会让每一条正文都「每帧同一位置」，统计固定界面时会被当成标题栏删掉，
+ * 所以统计固定带只看画面不同的帧。没有字的帧不算没动，它归「没识别到内容」。
+ */
+function stillFrameFlags(frames) {
+  const signature = frame => frame.lines
+    .filter(line => normalizeText(line.text))
+    .map(line => ({ key: normalizeText(line.text), x: line.x, y: line.y }))
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+  const signatures = frames.map(signature);
+  return signatures.map((current, index) => {
+    if (index === 0 || !current.length) return false;
+    const previous = signatures[index - 1];
+    return previous.length === current.length && current.every((line, at) =>
+      line.key === previous[at].key &&
+      Math.abs(line.y - previous[at].y) <= ANCHOR_CONFIG.shiftTolerance &&
+      Math.abs(line.x - previous[at].x) <= ANCHOR_CONFIG.shiftTolerance
+    );
+  });
+}
+
 function clusterDiffs(diffs) {
   const sorted = [...diffs].sort((a, b) => a - b);
   const clusters = [];
@@ -306,9 +328,11 @@ function skippedFrameWarnings(shifts) {
     if (!entries.length) continue;
     const count = edge === "all" ? entries.length + 1 : entries.length;
     const where = { leading: "开头", trailing: "末尾", all: "全部" }[edge];
-    const names = edge === "leading"
-      ? `${entries[0].shift.from}…${entries.at(-1).shift.from}`
-      : `${entries[0].shift.to}…${entries.at(-1).shift.to}`;
+    const names = {
+      leading: `${entries[0].shift.from}…${entries.at(-1).shift.from}`,
+      trailing: `${entries[0].shift.to}…${entries.at(-1).shift.to}`,
+      all: `${entries[0].shift.from}…${entries.at(-1).shift.to}`,
+    }[edge];
     const estimatedLines = entries.reduce((sum, { shift }) => sum + (shift.estimatedLines ?? 0), 0);
     warnings.push({
       pair: names,
@@ -761,14 +785,21 @@ function analyzeAnchorFrames(frames, options = {}) {
   if (!Array.isArray(frames) || frames.length < 2) {
     throw new RangeError("文本锚点路径至少需要 2 帧");
   }
-  const candidateFixedBands = findFixedBands(frames);
+  // 固定界面只在画面不同的帧之间统计：停着没动的帧不算数，只剩一帧画面时什么都不当固定界面。
+  const still = stillFrameFlags(frames);
+  const movingFrames = frames.filter((_, index) => !still[index]);
+  const stillFrameCount = frames.length - movingFrames.length;
+  const candidateFixedBands = movingFrames.length >= 2 ? findFixedBands(movingFrames) : new Set();
   // 帧数不够时，疑似固定界面的带仍然不拿来当锚点（状态栏时间这类每帧同位置的字
   // 会给位移 0 投票），但不再据此删行：分不清是固定界面还是碰巧同高的两条内容。
-  const tooFewFrames = frames.length < ANCHOR_CONFIG.fixedMinFrames;
+  const tooFewFrames = movingFrames.length < ANCHOR_CONFIG.fixedMinFrames;
   const fixedBands = tooFewFrames ? new Set() : candidateFixedBands;
+  const frameCountText = stillFrameCount
+    ? `画面不同的只有 ${movingFrames.length} 帧（共 ${frames.length} 帧，其余 ${stillFrameCount} 帧画面没动）`
+    : `只有 ${frames.length} 帧`;
   const layoutWarnings = tooFewFrames && candidateFixedBands.size
     ? [
-        `只有 ${frames.length} 帧，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
+        `${frameCountText}，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
         `疑似固定界面的 ${candidateFixedBands.size} 条横带没有删除；` +
         "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。",
       ]
@@ -794,6 +825,7 @@ function analyzeAnchorFrames(frames, options = {}) {
     fixedBands,
     candidateFixedBands,
     layoutWarnings,
+    stillFrameCount,
     contentLineCount: content.length,
     uniqueLines: deduped.lines,
     dedupeStats: deduped.stats,
