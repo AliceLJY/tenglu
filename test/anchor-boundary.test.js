@@ -753,3 +753,29 @@ test("三帧里三条相同的短消息落在同一屏幕高度、一左一右�
   assert.equal(out.filter(text => text === "12:30").length, 1);
   assert.equal(result.collapsedInterfaceLines, 4);
 });
+
+// ---------------------------------------------------------------------------
+// 合并前小补 2：钉住「画面没动」判据里的「八成」阈值。两帧都只有短字（不足 4 字，做不了锚点），
+// 测不出位移，这时判没判成没动只看对得上的行占几成。
+// ---------------------------------------------------------------------------
+
+/** 十行互不相同的短字；changed 指定第二帧里有几行换成了别的字（位置不变）。 */
+function shortOnlyFramePair(changed) {
+  const words = ["好的", "嗯嗯", "哈哈", "收到", "可以", "行吧", "谢谢", "晚安", "在吗", "走了"];
+  const other = ["甲乙", "丙丁", "戊己", "庚辛", "壬癸"];
+  const first = words.map((text, index) => line(text, 100 + index * 90, 40, 60));
+  const second = first.map((item, index) => (index < changed ? { ...item, text: other[index] } : item));
+  return framesOf(first, second);
+}
+
+test("测不出位移时，十行里对得上九行、八行算画面没动，只对得上七行不算（八成阈值）", () => {
+  // 前提：这两帧之间没有任何可用的锚点，位移那一关挡不住，只剩行数比例这一关。
+  const [first, second] = shortOnlyFramePair(3);
+  assert.equal(estimateShift(first.lines, second.lines, new Set()).total, 0);
+
+  assert.equal(analyzeAnchorFrames(shortOnlyFramePair(0)).stillFrameCount, 1);
+  assert.equal(analyzeAnchorFrames(shortOnlyFramePair(1)).stillFrameCount, 1);
+  assert.equal(analyzeAnchorFrames(shortOnlyFramePair(2)).stillFrameCount, 1);
+  assert.equal(analyzeAnchorFrames(shortOnlyFramePair(3)).stillFrameCount, 0);
+  assert.equal(analyzeAnchorFrames(shortOnlyFramePair(5)).stillFrameCount, 0);
+});
