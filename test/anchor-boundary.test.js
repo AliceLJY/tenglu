@@ -346,8 +346,8 @@ test("钉住疑似 bug B：模糊救援给出 -30 的假位移、零告警，第
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug C：帧数很少时（2 帧最容易），不同的两行碰巧落在同一个 20px 带，
-// 这条带被判成固定 UI，两帧里落在这条带上的内容行一起被删（拼丢，无告警）
+// bug C：帧数很少时（2 帧最容易），不同的两行碰巧落在同一个 20px 带，会被当成固定 UI。
+// 修法：少于 ANCHOR_CONFIG.fixedMinFrames 帧时不删疑似固定带，只告警。
 // ---------------------------------------------------------------------------
 
 function twoFramesSharingOneBand() {
@@ -361,29 +361,41 @@ function twoFramesSharingOneBand() {
   );
 }
 
-test(
-  "两帧录屏里不同内容碰巧落在同一高度，不应被当成固定 UI 删掉",
-  { todo: "疑似 bug C：findFixedBands 只看「这条带有没有字」，不看是不是同一行" },
-  () => {
-    const result = analyzeAnchorFrames(twoFramesSharingOneBand());
-    assert.equal(result.uniqueLines[0].text, "第甲条消息的内容足够长");
-    assert.equal(result.uniqueLines.length, 6);
-  },
-);
+test("两帧录屏里不同内容碰巧落在同一高度，不应被当成固定 UI 删掉", () => {
+  const result = analyzeAnchorFrames(twoFramesSharingOneBand());
+  assert.equal(result.uniqueLines[0].text, "第甲条消息的内容足够长");
+  assert.equal(result.uniqueLines.length, 6);
+});
 
-test("钉住疑似 bug C：y=100 的带被判成固定 UI，第一条「甲」被静默删除", () => {
+test("帧数不够时疑似固定带不删，但给出告警（带帧数和带数）", () => {
   const result = analyzeAnchorFrames(twoFramesSharingOneBand());
 
-  assert.deepEqual([...result.fixedBands], [5]);
+  assert.equal(result.fixedBands.size, 0);
+  assert.deepEqual([...result.candidateFixedBands], [5]);
+  assert.equal(result.layoutWarnings.length, 1);
+  assert.match(result.layoutWarnings[0], /只有 2 帧/);
+  assert.match(result.layoutWarnings[0], new RegExp(`少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧`));
   assert.equal(result.shifts[0].shift, 100);
-  assert.deepEqual(result.anchorWarnings, []);
-  assert.deepEqual(texts(result), [
-    "第乙条消息的内容足够长",
-    "第丙条消息的内容足够长",
-    "第丁条消息的内容足够长",
-    "第戊条消息的内容足够长",
-    "第己条消息的内容足够长",
-  ]);
+});
+
+function scrollingWithFixedTitle(frameCount) {
+  const title = line("固定标题栏文字", 20);
+  return framesOf(...Array.from({ length: frameCount }, (_, index) =>
+    [title, ...screenAt(index * 200)]));
+}
+
+test("帧数够了照常删固定界面；少一帧就保留并告警", () => {
+  const enough = analyzeAnchorFrames(scrollingWithFixedTitle(ANCHOR_CONFIG.fixedMinFrames));
+  assert.deepEqual(enough.layoutWarnings, []);
+  assert.ok(!texts(enough).includes("固定标题栏文字"));
+  assert.ok(DOC.every(text => texts(enough).includes(text)));
+
+  const tooFew = analyzeAnchorFrames(scrollingWithFixedTitle(ANCHOR_CONFIG.fixedMinFrames - 1));
+  assert.equal(tooFew.layoutWarnings.length, 1);
+  assert.ok(texts(tooFew).includes("固定标题栏文字"));
+  // 疑似固定带仍不参与位移投票，位移照样测对。
+  assert.ok(tooFew.shifts.every(shift => shift.shift === 200));
+  assert.ok(DOC.slice(0, 20).every(text => texts(tooFew).includes(text)));
 });
 
 // ---------------------------------------------------------------------------

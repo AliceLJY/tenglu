@@ -298,6 +298,7 @@ export async function processAnchorRecording(
       ? [`临时 JPEG 连续清理 ${cleanup.attemptCount} 次后仍残留 ${cleanup.remaining} 个。`]
       : [];
     const allWarnings = [
+      ...analysis.layoutWarnings,
       ...anchorWarnings,
       ...rendered.speakerWarnings,
       ...cleanupWarnings,

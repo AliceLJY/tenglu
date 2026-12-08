@@ -328,7 +328,11 @@ test("full analysis keeps compact frame indexes across a reliable shift", () => 
 
   assert.equal(result.shifts[0].shift, 100);
   assert.equal(result.anchorWarnings.length, 0);
-  assert.equal(result.uniqueLines.length, 3);
+  // bug C 修复后预期变化：只有 2 帧，不足 fixedMinFrames，「固定标题」不再删除
+  // （两帧各留一份，位置不同所以不合并），改为告警。原断言是 uniqueLines 3 条。
+  assert.equal(result.uniqueLines.filter(item => item.text !== "固定标题").length, 3);
+  assert.equal(result.uniqueLines.filter(item => item.text === "固定标题").length, 2);
+  assert.equal(result.layoutWarnings.length, 1);
 });
 
 test("alignment peaks reject middle-screen repeats and one-character fragments", () => {

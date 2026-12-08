@@ -2,6 +2,10 @@ const ANCHOR_CONFIG = Object.freeze({
   shiftTolerance: 3,
   fixedBand: 20,
   fixedRatio: 0.8,
+  // 帧太少时统计不出什么是固定界面：2 帧里两条不同的行碰巧落在同一条 20px 带，
+  // 就够 100% 命中。CC 实测（按评论区形状随机生成）静默丢行比例：2 帧约 13%、
+  // 3 帧约 2%、5 帧约 1.3%、8 帧以上基本为 0。少于这个帧数时不删、只告警。
+  fixedMinFrames: 8,
   dedupWindow: 90,
   sameBoxOverlap: 0.6,
   alignTolerance: 30,
@@ -567,8 +571,19 @@ function analyzeAnchorFrames(frames, options = {}) {
   if (!Array.isArray(frames) || frames.length < 2) {
     throw new RangeError("文本锚点路径至少需要 2 帧");
   }
-  const fixedBands = findFixedBands(frames);
-  const placedResult = placeFrames(frames, fixedBands, options);
+  const candidateFixedBands = findFixedBands(frames);
+  // 帧数不够时，疑似固定界面的带仍然不拿来当锚点（状态栏时间这类每帧同位置的字
+  // 会给位移 0 投票），但不再据此删行：分不清是固定界面还是碰巧同高的两条内容。
+  const tooFewFrames = frames.length < ANCHOR_CONFIG.fixedMinFrames;
+  const fixedBands = tooFewFrames ? new Set() : candidateFixedBands;
+  const layoutWarnings = tooFewFrames && candidateFixedBands.size
+    ? [
+        `只有 ${frames.length} 帧，少于 ${ANCHOR_CONFIG.fixedMinFrames} 帧时分不清固定界面和正文，` +
+        `疑似固定界面的 ${candidateFixedBands.size} 条横带没有删除；` +
+        "标题栏、状态栏、输入框的字可能重复出现在输出里，录长一点可避免。",
+      ]
+    : [];
+  const placedResult = placeFrames(frames, candidateFixedBands, options);
   const isFixed = line => fixedBands.has(bandForY(line.y));
   const content = placedResult.placed.filter(
     line => !isFixed(line) && normalizeText(line.text),
@@ -577,6 +592,8 @@ function analyzeAnchorFrames(frames, options = {}) {
   return {
     ...placedResult,
     fixedBands,
+    candidateFixedBands,
+    layoutWarnings,
     contentLineCount: content.length,
     uniqueLines: deduped.lines,
     dedupeStats: deduped.stats,
