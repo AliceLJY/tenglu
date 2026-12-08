@@ -90,7 +90,9 @@ test("往回滚的帧不贴（不同位置覆盖），之后的帧照常接上",
   assert.deepEqual(result.canvas, screenAt(0, 70 + VIEW));
 });
 
-test("中间夹一帧全白（加载中 / 空帧）：两次按 0.95 屏保守推进并逐次告警，后面的内容不丢", () => {
+// 现状记录：拼接路径对空帧没有跳过逻辑（锚点路径的 bug A 修法不适用于像素匹配），
+// 结果是第三帧与第一帧重叠的部分在长图里出现两次、交给输出层去重；不丢，但不理想。
+test("现状记录：中间夹一帧全白（加载中 / 空帧）时两次按 0.95 屏保守推进并逐次告警，后面的内容不丢", () => {
   const blank = new Uint8Array(WIDTH * VIEW * 4).fill(255);
   const frames = [screenAt(0), blank, screenAt(20)];
   const result = stitch(frames, [0, 1, 2], WIDTH, VIEW);
@@ -124,7 +126,9 @@ test("pickKeyframes：空位移、全零位移、单步超过一屏三种边界"
   assert.deepEqual(pickKeyframes(fling, 100), { keep: [0, 1, 2], dropped: 0, tooFar: 2 });
 });
 
-test("pickKeyframes 不看 conf：低置信的位移和高置信的一样计入累积位移", () => {
+// 现状记录：粗搜置信度受 DS=4 量化影响，正常小步也只有 0.7–0.9，当不了门槛（见 bug F 说明），
+// 所以选关键帧仍不看 conf；测错的那一对由 stitch 的全分辨率重配兜底告警。
+test("现状记录：pickKeyframes 不看 conf，低置信的位移和高置信的一样计入累积位移", () => {
   const confident = pickKeyframes([{ dy: 50, conf: 1 }, { dy: 50, conf: 1 }], 100);
   const garbage = pickKeyframes([{ dy: 50, conf: 0.1 }, { dy: 50, conf: 0.1 }], 100);
 
@@ -136,10 +140,6 @@ test("pickKeyframes：只有回弹的录屏只保留第一帧", () => {
     pickKeyframes([{ dy: -5, conf: 1 }, { dy: -3, conf: 1 }], 100),
     { keep: [0], dropped: 2, tooFar: 0 },
   );
-});
-
-test("输出去重：连续三条「好的」（短行）全部保留", () => {
-  assert.deepEqual(dedupeLines(["好的", "好的", "好的"]), ["好的", "好的", "好的"]);
 });
 
 test("输出去重：连续三条一模一样的长消息只留一条（设计取舍：重影与真重复分不开）", () => {

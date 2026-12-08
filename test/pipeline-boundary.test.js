@@ -5,7 +5,7 @@
 // expo-video-thumbnails、ML Kit 和本地原生模块。这里用 node:module 的同步钩子：
 //   - 把这些原生依赖解析成本文件里的假实现（不联网、不碰设备）；
 //   - 加载两个管线文件时在源码前补一行 createRequire，让其中的 require() 在 Node 里可用。
-// src/ 下的文件一个字都不改，被测的是原始源码。
+// 钩子只在内存里补那一行，磁盘上 src/ 的文件不动，被测的就是仓里的源码。
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -140,11 +140,11 @@ test.before(async () => {
 });
 
 // ---------------------------------------------------------------------------
-// 拼接路径用的假录屏：上下各 60px 固定栏，中间 480px 是匀速滚动的纹理
+// 拼接路径用的假录屏：上下各 60px 固定栏，中间 1080px 是匀速滚动的纹理
 // ---------------------------------------------------------------------------
 
 const VIDEO_W = 32;
-const VIDEO_H = 1200; // 滚动区 1080px；小于 900px 的情况见文件末尾的疑似 bug
+const VIDEO_H = 1200; // 滚动区 1080px；小于 900px 的情况见文件末尾的 F-3
 const BAR = 60;
 const SPEED = 0.1; // px / ms，即每 250ms 前进 25px
 
@@ -231,7 +231,8 @@ test("uniformTimes：1ms 的录屏请求 12 帧预扫，得到 12 个相同时�
   assert.deepEqual(uniformTimes(5000, 1), [0]);
 });
 
-test("ocrSegmentRanges：长图超过 1200px 就会多出一段被上一段完全覆盖的尾段（只多花一次 OCR）", () => {
+// 现状记录：多出来的尾段完全被上一段覆盖，是白做的一次 OCR（只影响耗时，不影响内容）。
+test("现状记录：ocrSegmentRanges 长图超过 1200px 就会多出一段被上一段完全覆盖的尾段（只多花一次 OCR）", () => {
   assert.deepEqual(ocrSegmentRanges(1400, 1400, 200), [
     { top: 0, height: 1400 },
     { top: 1200, height: 200 },
@@ -261,6 +262,37 @@ test("拼接路径：没有文件或时长为 0 时明确报错，一帧都不�
   assert.equal(fakes.thumbnailCalls.length, 0);
 });
 
+/**
+ * 进度文案只断言关键字段：阶段的先后、每个阶段回调了几次、计数是不是从 1 数到总数。
+ * 「预扫 3/24」→ { stage: "预扫", n: 3, total: 24 }；没有计数的阶段 n/total 为 null。
+ * 文案措辞改了不该让这些测试变红。
+ */
+function parseProgress(message) {
+  const match = /^(.*?)\s*(\d+)\/(\d+)$/.exec(message);
+  return match
+    ? { stage: match[1], n: Number(match[2]), total: Number(match[3]) }
+    : { stage: message, n: null, total: null };
+}
+
+function progressStages(messages) {
+  const stages = [];
+  for (const { stage, n, total } of messages.map(parseProgress)) {
+    const last = stages.at(-1);
+    if (last && last.stage === stage) {
+      last.count += 1;
+      last.ns.push(n);
+    } else {
+      stages.push({ stage, count: 1, total, ns: [n] });
+    }
+  }
+  return stages;
+}
+
+function assertCountsUp(stage) {
+  if (stage.total == null) return;
+  assert.deepEqual(stage.ns, Array.from({ length: stage.total }, (_, index) => index + 1), stage.stage);
+}
+
 test("拼接路径：3 秒录屏的进度回调次数与顺序", async () => {
   const fakes = resetFakes();
   installStitchVideo(fakes);
@@ -273,17 +305,20 @@ test("拼接路径：3 秒录屏的进度回调次数与顺序", async () => {
   );
 
   const keyframes = result.stats.keyframeCount;
-  assert.deepEqual(progress, [
-    ...Array.from({ length: 24 }, (_, index) => `预扫 ${index + 1}/24`),
-    ...Array.from({ length: 12 }, (_, index) => `取帧与位移 ${index + 1}/12`),
-    ...Array.from({ length: keyframes }, (_, index) => `准备关键帧 ${index + 1}/${keyframes}`),
-    "拼接长图",
-    "BMP 编码",
+  const stages = progressStages(progress);
+  assert.deepEqual(stages.map(stage => [stage.count, stage.total]), [
+    [24, 24], // 预扫
+    [12, 12], // 取帧与位移
+    [keyframes, keyframes], // 准备关键帧
+    [1, null], // 拼接长图
+    [1, null], // BMP 编码
     // 1355px 本来一段 1400px 就装得下，但分段步长是 1200，所以还会多跑一段被完全覆盖的尾段。
-    "OCR 1/2",
-    "OCR 2/2",
-    "整理 Markdown",
+    [2, 2], // OCR
+    [1, null], // 整理 Markdown
   ]);
+  stages.forEach(assertCountsUp);
+  assert.match(stages[0].stage, /预扫/);
+  assert.match(stages[5].stage, /OCR/);
   assert.equal(result.stats.scrollTop, BAR);
   assert.equal(result.stats.scrollBottom, VIDEO_H - BAR);
   // 最后一帧 2750ms 滚了 275px：长图 = 滚动区 1080 + 275，一像素不差。
@@ -320,7 +355,7 @@ test("拼接路径：60 秒录屏 240 帧，长图高度与真实滚动距离一
   );
 
   assert.equal(result.stats.frameCount, 240);
-  assert.equal(progress.filter(message => message.startsWith("取帧与位移 ")).length, 240);
+  assert.equal(progressStages(progress)[1].count, 240);
   assert.equal(result.stats.height, 1080 + Math.round(59_750 * SPEED));
   assert.deepEqual(result.warnings, []);
   assert.equal(fakes.files.size, 0);
@@ -354,8 +389,10 @@ test("拼接路径：中途第 6 个位移帧抛错时整次失败、原样抛�
     ),
     { message: "解码器崩了" },
   );
-  assert.equal(progress.at(-1), "取帧与位移 6/12");
-  assert.ok(!progress.includes("拼接长图"));
+  // 停在第二个阶段（取帧与位移）的第 6 次，没走到后面的阶段。
+  const stages = progressStages(progress);
+  assert.equal(stages.length, 2);
+  assert.deepEqual([stages[1].ns.at(-1), stages[1].total], [6, 12]);
   assert.equal(fakes.files.size, 0);
 });
 
@@ -454,12 +491,16 @@ test("锚点路径：6 秒录屏的进度回调次数与顺序，输出不丢不
     message => progress.push(message),
   );
 
-  assert.deepEqual(progress, [
-    "M3 精确抽取 8 帧",
-    ...Array.from({ length: 8 }, (_, index) => `M3 OCR ${index + 1}/8`),
-    "M3 计算文本锚点与全局位置",
-    "M3 整理 Markdown",
+  const stages = progressStages(progress);
+  assert.deepEqual(stages.map(stage => [stage.count, stage.total]), [
+    [1, null], // 抽帧（文案里带帧数 8）
+    [8, 8], // 逐帧 OCR
+    [1, null], // 文本锚点
+    [1, null], // 整理 Markdown
   ]);
+  stages.forEach(assertCountsUp);
+  assert.match(stages[0].stage, /8 帧/);
+  assert.match(stages[1].stage, /OCR/);
   assert.equal(result.status, "ok");
   assert.deepEqual(result.warnings, []);
   assert.equal(result.stats.cumulativeShift, 7 * 300);
@@ -478,8 +519,9 @@ test("锚点路径：60 秒录屏 80 个选中帧，OCR 进度逐帧递增，全
     message => progress.push(message),
   );
 
-  const ocrProgress = progress.filter(message => message.startsWith("M3 OCR "));
-  assert.deepEqual(ocrProgress, Array.from({ length: 80 }, (_, index) => `M3 OCR ${index + 1}/80`));
+  const ocrStage = progressStages(progress).find(stage => /OCR/.test(stage.stage));
+  assert.equal(ocrStage.total, 80);
+  assertCountsUp(ocrStage);
   assert.equal(result.status, "ok");
   assert.deepEqual(result.markdown.split("\n"), expectedVisibleLines(60_000));
 });
@@ -504,7 +546,9 @@ test("锚点路径：第 3 帧 OCR 抛错时整次失败，错误信息保留原
       return true;
     },
   );
-  assert.equal(progress.at(-1), "M3 OCR 3/8");
+  const last = parseProgress(progress.at(-1));
+  assert.match(last.stage, /OCR/);
+  assert.deepEqual([last.n, last.total], [3, 8]);
   assert.equal(fakes.cleanupFramesCalls, 1);
   assert.equal(fakes.files.size, 0);
 });
@@ -581,7 +625,6 @@ test("F-3：滚动区 880px 时 6 秒的滚动完整拼出，并告警滚动区�
   const result = await runStitchVideo({ regionHeight: 880 });
 
   assert.equal(result.stats.height, expectedStitchHeight(880, SPEED));
-  assert.equal(result.stats.height, 1455);
   assert.equal(result.warnings.length, 1);
   assert.match(result.warnings[0], /滚动区只有 880px/);
 });

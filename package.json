@@ -3,6 +3,9 @@
   "version": "0.3.0",
   "private": true,
   "main": "expo/AppEntry",
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "scripts": {
     "start": "expo start --dev-client",
     "android": "expo run:android",
