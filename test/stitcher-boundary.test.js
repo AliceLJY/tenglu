@@ -223,14 +223,23 @@ test("搜索范围外的垃圾匹配置信度低于 MATCH_CONF_MIN，且位移�
   }
 });
 
-test("现状记录：置信度落在 0.85–0.90 的匹配只告警、位置照用（周期纹理混叠，和真实匹配分不开）", () => {
+test("现状记录：置信度落在 0.85–0.90 的错配不告警、位置照用（周期纹理混叠，和真实匹配分不开）", () => {
   // 视口 1080 时可测范围 720px；真实前进 800 超出范围，这张合成纹理约每 613px 近似重复一次，
-  // 匹配落在 187px 处、conf 约 0.88。没有真机关键帧数据，不把会改位置的门槛提进这一档。
+  // 匹配落在 187px 处、conf 约 0.88。CC 量过真实基线：正常帧对最低 0.904，画质降一档会出现
+  // 0.883、0.894，所以 0.85–0.90 不再告警（第二轮 2）。这一类错配是已知残留，记在 PLAN.md。
   const view = 1080;
   const result = stitchTops([0, 800], view);
-  assert.equal(result.warnings.length, 1);
-  assert.match(result.warnings[0], /关键帧 1 .*偏低/);
+  assert.deepEqual(result.warnings, []);
   assert.ok(result.offsets[1] !== 800 && result.offsets[1] > 0, `offsets=${result.offsets}`);
+});
+
+test("低于 0.85 那一档照旧：保守推进 0.95 屏并告警", () => {
+  // 视口 1080、真实前进 1400：混叠落在 175px，conf 约 0.76，低于 0.85。
+  const view = 1080;
+  const result = stitchTops([0, 1400], view);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /保守推进/);
+  assert.deepEqual(result.offsets, [0, Math.round(view * 0.95)]);
 });
 
 test("搜索范围内的真实匹配置信度不受新门槛影响：前进 0~可测上限全部精确且零告警", () => {

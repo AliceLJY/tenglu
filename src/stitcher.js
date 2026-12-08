@@ -126,16 +126,15 @@ const KEYFRAME_MARGIN = 2 * REFINE;
  *
  *   conf < PAGE_JUMP_CONF   疑似页面跳转：保守推进 0.95 屏并告警（原有行为）
  *   conf < MATCH_CONF_MIN   位移测错：同样保守推进 0.95 屏并告警
- *   conf < MATCH_CONF_WARN  只告警、位置照用：这一档和真实匹配分不开，见下
  *
  * MATCH_CONF_MIN = 0.85 是 PLAN.md 原文的数（「conf 在翻车时会掉到 0.85 以下」，
- * 那张表里翻车是 0.69–0.78）。0.85–0.90 这一档在合成纹理上专门出现「周期纹理混叠」
- * 的翻车（0.85–0.88），但已验收基线的逐帧最低值是 0.93、真实回弹「正常在 0.9+」，
- * 没有真机关键帧数据就不能把会改位置的门槛提进这一档，所以这一档只告警不改位置。
+ * 那张表里翻车是 0.69–0.78）。CC 用两段真实基线量过：可测范围内测对的 2539 个真实帧对
+ * 0 个低于 0.85，但有 13 个低于 0.90（小红书，最低 0.904；抽帧画质降一档还会出现 0.883、0.894）。
+ * 所以不设「0.85–0.90 只告警」那一档：它在真实录屏上是误报，又不改输出。
+ * 合成周期纹理在这一档的混叠错配（0.85–0.88）因此不告警，记为残留（PLAN.md）。
  */
 const PAGE_JUMP_CONF = 0.5;
 const MATCH_CONF_MIN = 0.85;
-const MATCH_CONF_WARN = 0.90;
 
 function downsample(g, w, h) {
   const width = (w / DS) | 0;
@@ -377,12 +376,6 @@ function stitch(frames, keep, w, viewH) {
       off.push(off[off.length - 1] + Math.round(viewH * 0.95));
       continue;
     }
-    if (conf < MATCH_CONF_WARN) {
-      warnings.push(
-        `关键帧 ${i} 与前帧匹配置信度 ${conf.toFixed(2)} 偏低（${MATCH_CONF_MIN}–${MATCH_CONF_WARN}），` +
-        `测得位移 ${dy}px 可能不准（如滑动过快），该段可能缺失或重复`,
-      );
-    }
     if (dy <= 0) { skipped++; continue; }
     placedIdx.push(i);
     off.push(off[off.length - 1] + dy);
@@ -526,7 +519,6 @@ function dedupeLines(lines, opts = {}) {
 
 module.exports = {
   MATCH_CONF_MIN,
-  MATCH_CONF_WARN,
   PRESETS,
   cropRows,
   dedupeLines,

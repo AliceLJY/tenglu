@@ -672,17 +672,28 @@ test("F-3 回归样例：滚动区 912 / 885 / 800px、不同滚速下长图高�
   }
 });
 
-test("F：单步猛滑超出可测范围时至少会告警（内容丢失本身补不回来）", async () => {
-  // 滚动区 1080px（可测范围 720px），3 秒处一下子多滑 1300px。
-  const jump = 1300;
-  const result = await runStitchVideo({
+function runFlingVideo(jump) {
+  // 滚动区 1080px（可测范围 720px），3 秒处一下子多滑 jump px。
+  return runStitchVideo({
     regionHeight: 1080,
     frameAt: time => {
       const scroll = time * SPEED + (time >= 3000 ? jump : 0);
       return videoFrame(time, { speed: time > 0 ? scroll / time : 0 });
     },
   });
+}
+
+test("F：单步猛滑超出可测范围、匹配置信度跌破 0.85 时会告警（内容丢失本身补不回来）", async () => {
+  const result = await runFlingVideo(1600);
 
   assert.ok(result.warnings.length > 0, "猛滑之后应有告警");
   assert.ok(result.warnings.some(warning => /滑动过快/.test(warning)), JSON.stringify(result.warnings));
+});
+
+test("现状记录：多滑 1300px 时合成纹理混叠出 0.85–0.90 的错配，去掉那一档后不再告警", async () => {
+  // 第二轮 2 去掉了「0.85–0.90 只告警」一档（真实正常帧对最低 0.904，画质降一档就误报）。
+  // 这张合成纹理的周期混叠恰好落在这一档，所以这一例变成静默。CC 的真实帧猛滑数据见 PLAN.md 残留。
+  const result = await runFlingVideo(1300);
+
+  assert.deepEqual(result.warnings, []);
 });
