@@ -530,9 +530,14 @@ test("锚点路径：所有帧都识别不到字时明确报错，而不是输�
   );
 });
 
-test("锚点路径：中间一帧识别全空时结果标成 warning，两对告警都交给调用方展示", async () => {
-  const fakes = resetFakes();
-  installAnchorVideo(fakes, (time, call) => (call === 4 ? { blocks: [] } : textScreen(time)));
+test("锚点路径：中间一帧识别全空时跳过它、前后两帧互算，结果标成 warning 并说明跳过了几帧", async () => {
+  installAnchorVideo(resetFakes(), time => textScreen(time));
+  const clean = await anchorPipeline.processAnchorRecording(
+    { uri: "file:///v.mp4", duration: 6000 },
+    "generic",
+  );
+
+  installAnchorVideo(resetFakes(), (time, call) => (call === 4 ? { blocks: [] } : textScreen(time)));
 
   const result = await anchorPipeline.processAnchorRecording(
     { uri: "file:///v.mp4", duration: 6000 },
@@ -540,11 +545,17 @@ test("锚点路径：中间一帧识别全空时结果标成 warning，两对告
   );
 
   assert.equal(result.status, "warning");
-  assert.deepEqual(result.warnings, [
-    "f_0007.jpg→f_0010.jpg: 无共同文本（锚点 0，明确无重叠）",
-    "f_0010.jpg→f_0013.jpg: 无共同文本（锚点 0，明确无重叠）",
-  ]);
-  assert.equal(result.stats.anchorPassedCount, result.stats.anchorPairCount - 2);
+  assert.equal(result.warnings.length, 1);
+  // 一条告警、指向跨过空帧的那一对，写明跳过的帧数；不再说「明确无重叠」。
+  assert.match(result.warnings[0], /f_0007\.jpg→f_0013\.jpg/);
+  assert.match(result.warnings[0], /中间有 1 帧没识别到内容/);
+  assert.match(result.warnings[0], /已跳过/);
+  assert.doesNotMatch(result.warnings[0], /明确无重叠/);
+  assert.equal(result.stats.skippedFrameCount, 1);
+  // 跨过空帧的那一次互算本身是可信的，所以测过的每一对都通过。
+  assert.equal(result.stats.anchorPassedCount, result.stats.anchorPairCount - 1);
+  // 空帧之外的内容都在，输出与没有空帧的同一段录屏一致。
+  assert.equal(result.markdown, clean.markdown);
 });
 
 // ---------------------------------------------------------------------------

@@ -297,8 +297,31 @@ function estimateShift(previous, current, fixedBands, options = {}) {
   };
 }
 
+function skippedFrameWarnings(shifts) {
+  const warnings = [];
+  for (const edge of ["leading", "trailing", "all"]) {
+    const entries = shifts
+      .map((shift, index) => ({ shift, index }))
+      .filter(({ shift }) => shift.skippedEmpty && shift.edge === edge);
+    if (!entries.length) continue;
+    const count = edge === "all" ? entries.length + 1 : entries.length;
+    const where = { leading: "开头", trailing: "末尾", all: "全部" }[edge];
+    const names = edge === "leading"
+      ? `${entries[0].shift.from}…${entries.at(-1).shift.from}`
+      : `${entries[0].shift.to}…${entries.at(-1).shift.to}`;
+    warnings.push({
+      pair: names,
+      index: entries[0].index,
+      reasons: [`${where}有 ${count} 帧没识别到内容（空白或只有极短文字），已跳过`],
+      skipped: count,
+    });
+  }
+  return warnings;
+}
+
 function checkAnchors(shifts) {
-  return shifts.map((shift, index) => {
+  const measured = shifts.map((shift, index) => {
+    if (shift.skippedEmpty) return null;
     const ratio = shift.total ? shift.votes / shift.total : 0;
     const fuzzyCandidateTotal = shift.fuzzyCandidateTotal ?? 0;
     const fuzzyCandidateVotes = shift.fuzzyCandidateVotes ?? 0;
@@ -323,35 +346,119 @@ function checkAnchors(shifts) {
         `${ANCHOR_CONFIG.minVote * 100}%）`,
       );
     }
+    if (shift.skippedBefore) {
+      reasons.unshift(
+        `中间有 ${shift.skippedBefore} 帧没识别到内容（空白或只有极短文字），已跳过，` +
+        "前后两帧直接互算位移",
+      );
+    }
     return reasons.length
-      ? { pair: `${shift.from}→${shift.to}`, index, reasons }
+      ? {
+          pair: `${shift.bridgeFrom ?? shift.from}→${shift.to}`,
+          index,
+          reasons,
+          ...(shift.skippedBefore ? { skipped: shift.skippedBefore } : {}),
+        }
       : null;
   }).filter(Boolean);
+  return [...measured, ...skippedFrameWarnings(shifts)].sort((a, b) => a.index - b.index);
+}
+
+/** 实际测过位移（没被跳过）且没有锚点问题的相邻对数量。 */
+function countPassedAnchorPairs(shifts, warnings) {
+  const warned = new Set(
+    warnings.filter(warning => !warning.reasons.every(reason => /已跳过/.test(reason)))
+      .map(warning => warning.index),
+  );
+  return shifts.filter((shift, index) => !shift.skippedEmpty && !warned.has(index)).length;
+}
+
+/**
+ * 一帧里有没有可以拿来定位的字：去掉疑似固定带之后，至少一行归一化后 ≥ 4 字。
+ * 空帧（转场、加载、OCR 全空）或只剩极短碎字的帧没有这种行，和任何帧都测不出位移。
+ */
+function hasAnchorableContent(frame, fixedBands) {
+  return anchorLines(frame.lines, fixedBands).length > 0;
+}
+
+function skippedShiftEntry(frames, index, cumulativeShift, extra) {
+  return {
+    from: frames[index - 1].name,
+    to: frames[index].name,
+    shift: 0,
+    votes: 0,
+    total: 0,
+    exactTotal: 0,
+    fuzzyCandidates: 0,
+    fuzzyAccepted: 0,
+    fuzzyRejected: 0,
+    fuzzyRescue: false,
+    cumulativeShift,
+    skippedEmpty: true,
+    ...extra,
+  };
 }
 
 function placeFrames(frames, fixedBands, options = {}) {
-  const shifts = [];
+  // shifts 与相邻帧一一对应（shifts[k] 是第 k 帧→第 k+1 帧），去重按 frameIndex 切片取路径。
+  // 没有可定位内容的帧不记成位移 0 参与拼接：跳过它，让它前后两帧直接互算。
+  // 跳过的那几对记 skippedEmpty，并抄写跨过它们那一次互算的票数，保证路径可信度一致。
+  const shifts = Array(Math.max(frames.length - 1, 0)).fill(null);
+  const anchorable = frames.map(frame => hasAnchorableContent(frame, fixedBands));
+  const first = anchorable.indexOf(true);
+  if (first < 0) {
+    for (let index = 1; index < frames.length; index++) {
+      shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "all" });
+    }
+    return { cumulativeShift: 0, placed: [], shifts, skippedFrameCount: frames.length };
+  }
+  for (let index = 1; index <= first; index++) {
+    shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "leading" });
+  }
+
   let cumulativeShift = 0;
-  const placed = frames[0].lines.map(line => ({ ...line, gy: line.y }));
-  for (let index = 1; index < frames.length; index++) {
+  let reference = first;
+  let skippedFrameCount = first;
+  const placed = frames[first].lines.map(line => ({ ...line, gy: line.y }));
+  for (let index = first + 1; index < frames.length; index++) {
+    if (!anchorable[index]) {
+      skippedFrameCount += 1;
+      continue;
+    }
     const estimate = estimateShift(
-      frames[index - 1].lines,
+      frames[reference].lines,
       frames[index].lines,
       fixedBands,
       options,
     );
+    const skippedBetween = index - reference - 1;
+    for (let skipped = reference + 1; skipped < index; skipped++) {
+      shifts[skipped - 1] = skippedShiftEntry(frames, skipped, cumulativeShift, {
+        votes: estimate.votes,
+        total: estimate.total,
+      });
+    }
     cumulativeShift += estimate.shift;
-    shifts.push({
+    shifts[index - 1] = {
       from: frames[index - 1].name,
       to: frames[index].name,
       ...estimate,
       cumulativeShift,
-    });
+      ...(skippedBetween
+        ? { bridgeFrom: frames[reference].name, skippedBefore: skippedBetween }
+        : {}),
+    };
     for (const line of frames[index].lines) {
       placed.push({ ...line, gy: line.y + cumulativeShift });
     }
+    reference = index;
   }
-  return { cumulativeShift, placed, shifts };
+  for (let index = reference + 1; index < frames.length; index++) {
+    shifts[index - 1] = skippedShiftEntry(frames, index, cumulativeShift, {
+      edge: "trailing",
+    });
+  }
+  return { cumulativeShift, placed, shifts, skippedFrameCount };
 }
 
 function boxContainment(a, b) {
@@ -589,6 +696,7 @@ function analyzeAnchorFrames(frames, options = {}) {
     line => !isFixed(line) && normalizeText(line.text),
   );
   const deduped = dedupePlacedLineGroups(content, placedResult.shifts);
+  const anchorWarnings = checkAnchors(placedResult.shifts);
   return {
     ...placedResult,
     fixedBands,
@@ -598,7 +706,8 @@ function analyzeAnchorFrames(frames, options = {}) {
     uniqueLines: deduped.lines,
     dedupeStats: deduped.stats,
     dedupeDetails: deduped.details,
-    anchorWarnings: checkAnchors(placedResult.shifts),
+    anchorWarnings,
+    anchorPassedCount: countPassedAnchorPairs(placedResult.shifts, anchorWarnings),
   };
 }
 

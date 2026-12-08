@@ -258,44 +258,61 @@ test("固定 UI 判定：5 帧里 4 帧同一 20px 带有字才算固定，3 帧
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug A：中间夹一帧 OCR 全空，链不会跨过它，后面的帧按位移 0 叠在前面（顺序错 + 拼重）
+// bug A：中间夹一帧 OCR 全空（或只有极短碎字），以前按位移 0 叠回前一帧（顺序错 + 拼重）。
+// 现在跳过它，让前后两帧直接互算，并告警「中间有 N 帧没识别到内容，已跳过」。
 // ---------------------------------------------------------------------------
 
 function emptyMiddleFrames() {
   return framesOf(screenAt(0), [], screenAt(800));
 }
 
-test(
-  "中间一帧识别全空时，应跳过它、用前后两帧互相定位，输出与原文一致",
-  { todo: "疑似 bug A：placeFrames 对空帧算出位移 0，链断在空帧上" },
-  () => {
-    const result = analyzeAnchorFrames(emptyMiddleFrames());
-    assert.deepEqual(texts(result), DOC);
-  },
-);
+test("中间一帧识别全空时，应跳过它、用前后两帧互相定位，输出与原文一致", () => {
+  const result = analyzeAnchorFrames(emptyMiddleFrames());
+  assert.deepEqual(texts(result), DOC);
+  assert.equal(result.cumulativeShift, 800);
+  assert.equal(result.skippedFrameCount, 1);
+});
 
-test("钉住疑似 bug A：空帧两侧位移都记 0，第三帧叠回第一帧位置，交错且重复", () => {
+test("跳过空帧时只给一条告警，写明跳过了几帧，不再说「明确无重叠」", () => {
   const result = analyzeAnchorFrames(emptyMiddleFrames());
 
-  // 两对都退化成位移 0 + 「无共同文本」告警（告警措辞是「明确无重叠」，其实是空帧）。
-  assert.deepEqual(result.shifts.map(shift => [shift.shift, shift.total]), [[0, 0], [0, 0]]);
-  assert.equal(result.cumulativeShift, 0);
-  assert.deepEqual(
-    result.anchorWarnings.map(warning => warning.reasons.join("")),
-    ["无共同文本（锚点 0，明确无重叠）", "无共同文本（锚点 0，明确无重叠）"],
-  );
-  // 前 6 行：00 与 15 交错出现（顺序错）。
-  assert.deepEqual(texts(result).slice(0, 6), [
-    "第00条消息内容足够长",
-    "第15条消息内容足够长",
-    "第01条消息内容足够长",
-    "第16条消息内容足够长",
-    "第02条消息内容足够长",
-    "第17条消息内容足够长",
-  ]);
-  // 第 15~19 条在两帧里都看得到，各出现两次（拼重）；总行数 35 而不是 30。
-  assert.equal(result.uniqueLines.length, 35);
-  assert.equal(texts(result).filter(text => text === "第15条消息内容足够长").length, 2);
+  assert.equal(result.anchorWarnings.length, 1);
+  const [warning] = result.anchorWarnings;
+  assert.equal(warning.pair, "f0→f2");
+  assert.match(warning.reasons.join(""), /中间有 1 帧没识别到内容/);
+  assert.match(warning.reasons.join(""), /已跳过/);
+  assert.doesNotMatch(warning.reasons.join(""), /明确无重叠/);
+  assert.equal(result.anchorPassedCount, 1);
+});
+
+test("连续两帧只有极短碎字也算没内容，一并跳过", () => {
+  const noise = [line("嗯", 300), line("1/2", 600)];
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), noise, noise, screenAt(700)));
+
+  assert.deepEqual(texts(result), DOC);
+  assert.equal(result.cumulativeShift, 700);
+  assert.match(result.anchorWarnings[0].reasons.join(""), /中间有 2 帧没识别到内容/);
+});
+
+test("开头或末尾的空帧也跳过并告警，正文不受影响", () => {
+  const result = analyzeAnchorFrames(framesOf([], screenAt(0), screenAt(400), screenAt(800), []));
+
+  assert.deepEqual(texts(result), DOC);
+  assert.deepEqual(result.shifts.map(shift => shift.shift), [0, 400, 400, 0]);
+  const reasons = result.anchorWarnings.map(warning => warning.reasons.join(""));
+  assert.equal(reasons.length, 2);
+  assert.match(reasons[0], /开头有 1 帧没识别到内容/);
+  assert.match(reasons[1], /末尾有 1 帧没识别到内容/);
+  assert.equal(result.anchorPassedCount, 2);
+});
+
+test("跨过空帧的互算测不出共同文本时，仍报无重叠，并带上跳过的帧数", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), [], screenAt(1300)));
+
+  const reasons = result.anchorWarnings[0].reasons.join("");
+  assert.match(reasons, /中间有 1 帧没识别到内容/);
+  assert.match(reasons, /无共同文本/);
+  assert.equal(result.anchorPassedCount, 0);
 });
 
 // ---------------------------------------------------------------------------
