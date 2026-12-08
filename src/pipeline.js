@@ -10,6 +10,7 @@ const {
   detectScrollRegion,
   encodeBMP,
   estimateShiftCoarsePrepared,
+  maxMeasurableAdvance,
   pickKeyframes,
   prepareFrameCoarseGray,
   stitch,
@@ -35,6 +36,10 @@ const FPS = 4;
 const OCR_HEIGHT = 1400;
 const OCR_OVERLAP = 200;
 const SLOW_THUMBNAIL_MS = 2000;
+// 滚动区矮于它时，0.6×视高 的关键帧间距会超出一次性匹配的可测范围（视高 − 360），
+// 逐帧粗搜能容忍的单步滑动也只剩一半左右。关键帧间距已按可测范围收紧，但快速滑动
+// 仍更容易测不准，所以进管线时就告警（见 PLAN.md「适用范围」）。
+const MIN_RELIABLE_VIEW_HEIGHT = 900;
 
 function now() {
   return globalThis.performance?.now?.() ?? Date.now();
@@ -220,6 +225,10 @@ export async function processRecording(asset, app = "wechat", onProgress) {
       );
     }
     const viewHeight = region.bottom - region.top;
+    const viewWarning = viewHeight < MIN_RELIABLE_VIEW_HEIGHT
+      ? `滚动区只有 ${viewHeight}px（矮于 ${MIN_RELIABLE_VIEW_HEIGHT}px，常见于 480P 录屏、半屏评论弹层、分屏），` +
+        `单步滑动超过约 ${Math.max(0, maxMeasurableAdvance(viewHeight))}px 就测不准，快速滑过的段落可能缺失。`
+      : "";
     timings.prescan = elapsed(phaseStarted);
 
     // 2) Fixed 4fps extraction and adjacent-frame shifts.
@@ -365,9 +374,10 @@ export async function processRecording(asset, app = "wechat", onProgress) {
     const warnings = [...(stitched.warnings || [])];
     if (keyframes.tooFar) {
       warnings.unshift(
-        `${keyframes.tooFar} 处滑动过快、相邻关键帧没有重叠，该段内容可能缺失。`,
+        `${keyframes.tooFar} 处滑动过快、相邻关键帧间距超出位移可测范围，该段内容可能缺失。`,
       );
     }
+    if (viewWarning) warnings.unshift(viewWarning);
 
     return {
       markdown,
@@ -395,6 +405,7 @@ export async function processRecording(asset, app = "wechat", onProgress) {
 
 export const PIPELINE_CONSTANTS = {
   FPS,
+  MIN_RELIABLE_VIEW_HEIGHT,
   OCR_HEIGHT,
   OCR_OVERLAP,
   SLOW_THUMBNAIL_MS,

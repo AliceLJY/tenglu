@@ -548,36 +548,65 @@ test("锚点路径：中间一帧识别全空时结果标成 warning，两对告
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug F-3（拼丢，静默）：滚动区矮于 900px 时，关键帧间距 0.6×视高 超过了
-// 位移搜索能测到的最大前进量（视高 − 360），每一对关键帧都测不准，长图大段缺失且没有告警。
-// 位置：src/stitcher.js:283 pickKeyframes 的 overlap=0.6，与 src/stitcher.js:246-249
-// estimateShift 的搜索范围；单独复现见 test/stitcher-boundary.test.js 的 bug F。
-// 这里用 1000px 高、上下栏各 60px（滚动区 880px）的录屏，匀速滚 6 秒共 575px。
+// bug F-3（已修）：滚动区矮于约 900px 时，关键帧间距 0.6×视高 超过了一次性匹配的
+// 可测范围（视高 − 360），每一对关键帧都测不准，长图大段缺失且没有告警。
+// 现在 pickKeyframes 把间距收紧到可测范围之内（够高的滚动区不受影响），
+// 进管线时滚动区矮于 900px 另外告警一次。
 // ---------------------------------------------------------------------------
 
-const SHORT_VIEW_HEIGHT = 1000;
-const SHORT_VIEW_EXPECTED = SHORT_VIEW_HEIGHT - 2 * BAR + Math.round(5750 * SPEED);
-
-async function runShortView() {
+async function runStitchVideo({ regionHeight, speed = SPEED, durationMs = 6000, frameAt } = {}) {
   const fakes = resetFakes();
-  installStitchVideo(fakes, time => videoFrame(time, { height: SHORT_VIEW_HEIGHT }));
-  return pipeline.processRecording({ uri: "file:///v.mp4", duration: 6000 }, "generic");
+  const height = regionHeight + 2 * BAR;
+  installStitchVideo(fakes, frameAt ?? (time => videoFrame(time, { height, speed })));
+  return pipeline.processRecording({ uri: "file:///v.mp4", duration: durationMs }, "generic");
 }
 
-test("疑似 bug F-3（钉住现状）：滚动区 880px 时 6 秒的滚动全部丢失，长图只剩一屏且没有告警", async () => {
-  const result = await runShortView();
+function expectedStitchHeight(regionHeight, speed, durationMs = 6000) {
+  const lastFrame = fixedFpsTimes(durationMs, 4).at(-1);
+  return regionHeight + Math.round(lastFrame * speed);
+}
 
-  assert.equal(SHORT_VIEW_EXPECTED, 1455);
-  assert.equal(result.stats.keyframeCount, 3);
-  assert.equal(result.stats.height, 880);
-  assert.deepEqual(result.warnings, []);
+test("F-3：滚动区 880px 时 6 秒的滚动完整拼出，并告警滚动区偏矮", async () => {
+  const result = await runStitchVideo({ regionHeight: 880 });
+
+  assert.equal(result.stats.height, expectedStitchHeight(880, SPEED));
+  assert.equal(result.stats.height, 1455);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /滚动区只有 880px/);
 });
 
-test("疑似 bug F-3（期望）：滚动区 880px 时长图应包含全部 575px 滚动内容，或至少给出告警", { todo: "滚动区矮于 900px 时关键帧间距超出位移搜索范围" }, async () => {
-  const result = await runShortView();
+test("F-3 回归样例：滚动区 912 / 885 / 800px、不同滚速下长图高度都与真实滚动距离一致", async () => {
+  // 这些速度里 885px 的 0.10、0.18 和 800px 的全部，在修之前都会拼错（少几百到几千像素）。
+  const cases = [
+    [912, [0.1, 0.5, 0.9]],
+    [885, [0.1, 0.18, 0.6]],
+    [800, [0.08, 0.18, 0.3, 0.48, 0.64, 0.92]],
+  ];
+  for (const [regionHeight, speeds] of cases) {
+    for (const speed of speeds) {
+      const result = await runStitchVideo({ regionHeight, speed });
+      assert.equal(
+        result.stats.height,
+        expectedStitchHeight(regionHeight, speed),
+        `滚动区 ${regionHeight}px、速度 ${speed}px/ms`,
+      );
+      // 矮于 900px 的两档每次都告警一次（只告警滚动区偏矮，没有别的告警）。
+      assert.equal(result.warnings.length, regionHeight < 900 ? 1 : 0, `滚动区 ${regionHeight}px`);
+    }
+  }
+});
 
-  assert.ok(
-    result.stats.height === SHORT_VIEW_EXPECTED || result.warnings.length > 0,
-    `长图 ${result.stats.height}px，应为 ${SHORT_VIEW_EXPECTED}px；告警 ${JSON.stringify(result.warnings)}`,
-  );
+test("F：单步猛滑超出可测范围时至少会告警（内容丢失本身补不回来）", async () => {
+  // 滚动区 1080px（可测范围 720px），3 秒处一下子多滑 1300px。
+  const jump = 1300;
+  const result = await runStitchVideo({
+    regionHeight: 1080,
+    frameAt: time => {
+      const scroll = time * SPEED + (time >= 3000 ? jump : 0);
+      return videoFrame(time, { speed: time > 0 ? scroll / time : 0 });
+    },
+  });
+
+  assert.ok(result.warnings.length > 0, "猛滑之后应有告警");
+  assert.ok(result.warnings.some(warning => /滑动过快/.test(warning)), JSON.stringify(result.warnings));
 });

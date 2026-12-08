@@ -106,6 +106,37 @@ function detectScrollRegion(grays, w, h, opts = {}) {
 
 const DS = 4, OFF = 60, BAND = 300, REFINE = 24;
 
+/**
+ * 一次性匹配能测到的最大前进量：模板取新帧 OFF..OFF+BAND 行，必须整段落在旧帧里，
+ * 所以 dy 最大只到 视高 − OFF − BAND（视高 1368 时约 1008px，880 时只有 520px）。
+ * 真实前进量超过它时，搜索范围内根本没有正确答案，返回的是垃圾位移。
+ */
+function maxMeasurableAdvance(viewH) {
+  return viewH - OFF - BAND;
+}
+
+/**
+ * 关键帧间距在「可测范围」之下再留的余量：逐帧粗搜每步有 ±4px 量化误差，
+ * 累积到关键帧间距上要留出空间，不能贴着可测上限选帧。取两个精搜半径。
+ */
+const KEYFRAME_MARGIN = 2 * REFINE;
+
+/**
+ * 一次性匹配的置信度门槛（关键帧对关键帧，全分辨率精搜后的 conf）。
+ *
+ *   conf < PAGE_JUMP_CONF   疑似页面跳转：保守推进 0.95 屏并告警（原有行为）
+ *   conf < MATCH_CONF_MIN   位移测错：同样保守推进 0.95 屏并告警
+ *   conf < MATCH_CONF_WARN  只告警、位置照用：这一档和真实匹配分不开，见下
+ *
+ * MATCH_CONF_MIN = 0.85 是 PLAN.md 原文的数（「conf 在翻车时会掉到 0.85 以下」，
+ * 那张表里翻车是 0.69–0.78）。0.85–0.90 这一档在合成纹理上专门出现「周期纹理混叠」
+ * 的翻车（0.85–0.88），但已验收基线的逐帧最低值是 0.93、真实回弹「正常在 0.9+」，
+ * 没有真机关键帧数据就不能把会改位置的门槛提进这一档，所以这一档只告警不改位置。
+ */
+const PAGE_JUMP_CONF = 0.5;
+const MATCH_CONF_MIN = 0.85;
+const MATCH_CONF_WARN = 0.90;
+
 function downsample(g, w, h) {
   const width = (w / DS) | 0;
   const height = (h / DS) | 0;
@@ -257,11 +288,20 @@ function estimateShift(oldG, newG, w, h) {
 }
 
 /**
- * 选关键帧。相邻关键帧的间隔必须小于一屏，否则两帧之间没有重叠、
+ * 选关键帧。相邻关键帧的间隔必须小于一次性匹配的可测范围（视高 − 360），否则
  * 后面的一次性匹配会失败并静默少算位移（丢内容）。所以一旦某帧跨过上限
  * 就回退选它的前一帧，而不是"选第一个超过 60% 的帧"。
  */
 function pickKeyframes(shifts, viewH, overlap = 0.6) {
+  // 关键帧间距不能超过 stitch 一次性匹配的可测范围（视高 − 360），否则这一对必然测错。
+  // 视高 ≥ 约 1020px 时 0.6×视高 本来就在范围内，这里不起作用（两段已验收基线都在此列）；
+  // 视高更矮（480P 录屏、半屏评论弹层、分屏）时按可测范围收紧。
+  // 视高小到可测范围 ≤ 余量时（只出现在抽象单元测试里），保持原来的 0.6×视高。
+  const measurable = maxMeasurableAdvance(viewH);
+  const spacing = measurable > KEYFRAME_MARGIN
+    ? Math.min(viewH * overlap, measurable - KEYFRAME_MARGIN)
+    : viewH * overlap;
+  const unreachable = measurable > KEYFRAME_MARGIN ? measurable : viewH;
   // 回弹帧（相对前一帧位移为负的帧）从候选里真实排除。
   // 早期版本只数了个 dropped 计数、什么都没排除——微信素材上结果碰巧正确
   // （回弹帧的 cum 与前帧相同、不触发选帧），但那是巧合不是保证：
@@ -280,12 +320,13 @@ function pickKeyframes(shifts, viewH, overlap = 0.6) {
   const keep = [0];
   let last = 0, tooFar = 0;
   for (let k = 1; k < cum.length; k++) {
-    if (cum[k] - cum[last] > viewH * overlap) {
+    if (cum[k] - cum[last] > spacing) {
       let cand = k - 1 > last ? k - 1 : k;
       cand = prevSolid(cand);                   // 候选是回弹帧 → 往前找实帧
       if (cand <= last) cand = rebound.has(k) ? prevSolid(k) : k;
       if (cand <= last) continue;               // 附近全是回弹，等下一个
-      if (cum[cand] - cum[last] >= viewH) tooFar++;
+      // 超出可测范围（不只是「没有重叠」）就测不准，如实计数。
+      if (cum[cand] - cum[last] > unreachable) tooFar++;
       keep.push(cand);
       last = cand;
     }
@@ -313,9 +354,9 @@ function stitch(frames, keep, w, viewH) {
   for (let i = 1; i < grays.length; i++) {
     const ref = placedIdx[placedIdx.length - 1];
     const { dy, conf } = estimateShift(grays[ref], grays[i], w, viewH);
-    if (conf < 0.5) {
+    if (conf < MATCH_CONF_MIN) {
       // ⚠️ 本分支必须在 dy<=0 判断【之前】，这是有意的顺序，不是 bug：
-      // conf<0.5 说明匹配本身不可信，此时 dy 是垃圾值——它的正负都不携带信息，
+      // conf 低于门槛说明匹配本身不可信，此时 dy 是垃圾值——它的正负都不携带信息，
       // 一个"低置信的负 dy"不能当回弹处理（走跳过分支会让 anchor 卡死）。
       // 回弹是真实滚动、匹配得上，其 conf 正常在 0.9+，不会落进本分支。
       //
@@ -324,10 +365,23 @@ function stitch(frames, keep, w, viewH) {
       // 卡死在跳转前、后面全丢（Minis 在 iSH 侧实测：卡死让长图 13861 只剩 7657）。
       // 按它验证过的方案：保守推进 0.95×视口（宁可多不可少，重叠交给去重），
       // 把跳转后的帧当新 anchor 贴上，链继续。
-      warnings.push(`关键帧 ${i} 与前帧匹配置信度仅 ${conf.toFixed(2)}（疑似页面跳转），按 0.95 屏保守推进`);
+      //
+      // conf 在 0.5–0.85 之间：不像页面跳转那样整屏换掉，但位移已经测错——典型是两关键帧之间
+      // 的前进量超出了可测范围（单步猛滑、滚动区太矮），搜索范围里没有正确答案。
+      // 以前这一档被当成正常匹配直接用（或当回弹跳过），零告警；现在走同一条保守退路。
+      const reason = conf < PAGE_JUMP_CONF
+        ? "疑似页面跳转"
+        : `低于 ${MATCH_CONF_MIN}，位移可能测错：滑动过快或画面突变`;
+      warnings.push(`关键帧 ${i} 与前帧匹配置信度仅 ${conf.toFixed(2)}（${reason}），按 0.95 屏保守推进`);
       placedIdx.push(i);
       off.push(off[off.length - 1] + Math.round(viewH * 0.95));
       continue;
+    }
+    if (conf < MATCH_CONF_WARN) {
+      warnings.push(
+        `关键帧 ${i} 与前帧匹配置信度 ${conf.toFixed(2)} 偏低（${MATCH_CONF_MIN}–${MATCH_CONF_WARN}），` +
+        `测得位移 ${dy}px 可能不准（如滑动过快），该段可能缺失或重复`,
+      );
     }
     if (dy <= 0) { skipped++; continue; }
     placedIdx.push(i);
@@ -426,6 +480,8 @@ function dedupeLines(lines, opts = {}) {
 }
 
 module.exports = {
+  MATCH_CONF_MIN,
+  MATCH_CONF_WARN,
   PRESETS,
   cropRows,
   dedupeLines,
@@ -434,6 +490,7 @@ module.exports = {
   estimateShift,
   estimateShiftCoarse,
   estimateShiftCoarsePrepared,
+  maxMeasurableAdvance,
   pickKeyframes,
   prepareCoarseGray,
   prepareFrameCoarseGray,

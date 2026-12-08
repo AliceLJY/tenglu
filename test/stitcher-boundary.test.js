@@ -6,8 +6,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 
 const {
+  MATCH_CONF_MIN,
   dedupeLines,
   estimateShift,
+  maxMeasurableAdvance,
   pickKeyframes,
   stitch,
   toGray,
@@ -179,52 +181,89 @@ test("钉住疑似 bug E：4 个汉字的重复保留，4 个 emoji 的重复被
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug F：两关键帧之间的前进量超过模板搜索范围（视口 - 360）时，
-// estimateShift 返回一个置信度仍 ≥0.5 的垃圾位移，stitch 不告警：
-//   - 真实前进 100（还有 300 行重叠）→ 垃圾值为负，被当回弹跳过（拼丢）
-//   - 真实前进 800（零重叠）→ 垃圾值 21，被当正常滚动贴上（拼丢 + 错位）
+// bug F（已修）：两关键帧之间的前进量超过模板搜索范围（视口 − 360）时，estimateShift
+// 返回的是垃圾位移。以前只有 conf < 0.5 才拦，0.5–0.93 的垃圾值被当成正常滚动或回弹，零告警。
+// 现在 conf < MATCH_CONF_MIN（0.85，PLAN.md 原文的数）走 0.95 屏保守推进并告警；
+// 0.85–0.90 只告警、位置照用（这一档和真实匹配分不开，见 src/stitcher.js 的注释）。
 // ---------------------------------------------------------------------------
 
-test(
-  "前进量超出搜索范围时，stitch 应告警或走保守推进，不能静默跳过或错贴",
-  { todo: "疑似 bug F：conf 0.5 门槛挡不住搜索范围外的垃圾匹配" },
-  () => {
-    for (const tops of [[0, 100], [0, 800]]) {
-      const result = stitchTops(tops);
-      assert.ok(result.warnings.length > 0, `tops=${tops}`);
-    }
-  },
-);
-
-test("钉住疑似 bug F-1：前进 100（重叠 300 行）被误判为回弹，第二帧整帧不贴、零告警", () => {
-  const estimate = estimateShift(
-    toGray(screenAt(0), WIDTH, VIEW),
-    toGray(screenAt(100), WIDTH, VIEW),
-    WIDTH,
-    VIEW,
-  );
-  assert.equal(estimate.dy, -60);
-  assert.ok(estimate.conf >= 0.5 && estimate.conf < 0.9, `conf=${estimate.conf}`);
-
-  const result = stitchTops([0, 100]);
-  assert.deepEqual(result.offsets, [0]);
-  assert.equal(result.skipped, 1);
-  assert.deepEqual(result.warnings, []);
-  assert.equal(result.height, VIEW);
+test("前进量超出搜索范围时，stitch 告警并走 0.95 屏保守推进，不静默跳过或错贴", () => {
+  // 视口 400 时可测范围只有 40px：前进 100（还有 300 行重叠）、前进 800（零重叠）都测不了。
+  for (const tops of [[0, 100], [0, 800]]) {
+    const result = stitchTops(tops);
+    assert.equal(result.warnings.length, 1, `tops=${tops}`);
+    assert.match(result.warnings[0], /关键帧 1 .*保守推进/);
+    assert.deepEqual(result.offsets, [0, Math.round(VIEW * 0.95)], `tops=${tops}`);
+    assert.equal(result.skipped, 0);
+  }
 });
 
-test("钉住疑似 bug F-2：零重叠（前进 800）被贴在 21px 处、零告警", () => {
-  const estimate = estimateShift(
-    toGray(screenAt(0), WIDTH, VIEW),
-    toGray(screenAt(800), WIDTH, VIEW),
-    WIDTH,
-    VIEW,
-  );
-  assert.equal(estimate.dy, 21);
-  assert.ok(estimate.conf >= 0.5 && estimate.conf < 0.9, `conf=${estimate.conf}`);
+test("搜索范围外的垃圾匹配置信度低于 MATCH_CONF_MIN，且位移不等于真实前进量", () => {
+  for (const advance of [100, 800]) {
+    const estimate = estimateShift(
+      toGray(screenAt(0), WIDTH, VIEW),
+      toGray(screenAt(advance), WIDTH, VIEW),
+      WIDTH,
+      VIEW,
+    );
+    assert.notEqual(estimate.dy, advance);
+    assert.ok(estimate.conf < MATCH_CONF_MIN, `advance=${advance} conf=${estimate.conf}`);
+  }
+});
 
-  const result = stitchTops([0, 800]);
-  assert.deepEqual(result.offsets, [0, 21]);
-  assert.equal(result.skipped, 0);
-  assert.deepEqual(result.warnings, []);
+test("现状记录：置信度落在 0.85–0.90 的匹配只告警、位置照用（周期纹理混叠，和真实匹配分不开）", () => {
+  // 视口 1080 时可测范围 720px；真实前进 800 超出范围，这张合成纹理约每 613px 近似重复一次，
+  // 匹配落在 187px 处、conf 约 0.88。没有真机关键帧数据，不把会改位置的门槛提进这一档。
+  const view = 1080;
+  const result = stitchTops([0, 800], view);
+  assert.equal(result.warnings.length, 1);
+  assert.match(result.warnings[0], /关键帧 1 .*偏低/);
+  assert.ok(result.offsets[1] !== 800 && result.offsets[1] > 0, `offsets=${result.offsets}`);
+});
+
+test("搜索范围内的真实匹配置信度不受新门槛影响：前进 0~可测上限全部精确且零告警", () => {
+  const view = 1080;
+  for (const advance of [0, 25, 300, maxMeasurableAdvance(view)]) {
+    const result = stitchTops([0, advance], view);
+    assert.deepEqual(result.warnings, [], `advance=${advance}`);
+    assert.deepEqual(result.offsets, advance > 0 ? [0, advance] : [0], `advance=${advance}`);
+  }
+});
+
+test("pickKeyframes：滚动区矮于约 1020px 时关键帧间距收紧到可测范围之内", () => {
+  const steps = Array.from({ length: 60 }, () => ({ dy: 25, conf: 1 }));
+  for (const view of [800, 880, 912]) {
+    const { keep, tooFar } = pickKeyframes(steps, view);
+    const gaps = keep.slice(1).map((frame, index) => (frame - keep[index]) * 25);
+    assert.equal(tooFar, 0);
+    assert.ok(
+      gaps.every(gap => gap <= maxMeasurableAdvance(view)),
+      `view=${view} gaps=${gaps} 上限=${maxMeasurableAdvance(view)}`,
+    );
+  }
+});
+
+test("pickKeyframes：滚动区够高时（已验收基线 1368px）选帧与原来的 0.6×视高 完全一样", () => {
+  const steps = Array.from({ length: 108 }, (_, index) => ({ dy: 20 + (index % 7) * 9, conf: 1 }));
+  const view = 1368;
+  const { keep } = pickKeyframes(steps, view);
+  // 原规则：累积位移一超过 0.6×视高 就选它的前一帧。
+  const expected = [0];
+  let cum = 0;
+  const cums = [0, ...steps.map(step => (cum += step.dy))];
+  let last = 0;
+  for (let k = 1; k < cums.length; k++) {
+    if (cums[k] - cums[last] > view * 0.6) {
+      expected.push(k - 1);
+      last = k - 1;
+    }
+  }
+  if (cums.length - 1 > expected.at(-1)) expected.push(cums.length - 1);
+  assert.deepEqual(keep, expected);
+});
+
+test("pickKeyframes：单步超出可测范围（视高 − 360）即计入 tooFar，不必等到超过一整屏", () => {
+  const view = 1368;
+  const steps = [{ dy: 30, conf: 1 }, { dy: maxMeasurableAdvance(view) + 50, conf: 1 }, { dy: 30, conf: 1 }];
+  assert.equal(pickKeyframes(steps, view).tooFar, 1);
 });
