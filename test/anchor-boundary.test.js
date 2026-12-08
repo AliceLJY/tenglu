@@ -1,0 +1,426 @@
+// 文本锚点路径（M3，安卓默认）的拼接边界测试：输入全部是手搓的 OCR 文字行，
+// 不依赖真实截图或 ML Kit。关注三类悄悄发生的错误：拼丢、拼重、顺序错。
+//
+// 「钉住」的测试断言的是当前的错误行为本身（不是「抛任何错」），
+// 对应的期望行为写成 todo 测试；修好以后把钉子删掉、去掉 todo 即可。
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const {
+  ANCHOR_CONFIG,
+  analyzeAnchorFrames,
+  estimateShift,
+  findFixedBands,
+  prepareWechatMessages,
+  renderPlain,
+} = require("../src/anchor-utils");
+
+function line(text, y, x = 40, w = 400, h = 30) {
+  return { text, x, y, w, h };
+}
+
+/** 把每帧的行数组变成 analyzeAnchorFrames 的输入，frameIndex 按帧序号填。 */
+function framesOf(...frameLines) {
+  return frameLines.map((lines, frameIndex) => ({
+    name: `f${frameIndex}`,
+    lines: lines.map(item => ({ ...item, frameIndex })),
+  }));
+}
+
+// 一份 30 行的「聊天记录」，行距 55px，可视区 y∈[80,1200)。每行文本唯一且够长，可做锚点。
+const DOC = Array.from(
+  { length: 30 },
+  (_, index) => `第${String(index).padStart(2, "0")}条消息内容足够长`,
+);
+
+/** 屏幕顶部滚到全局 top 时，这一帧能看到的行（局部 y）。 */
+function screenAt(top) {
+  const lines = [];
+  DOC.forEach((text, index) => {
+    const y = 100 + index * 55 - top;
+    if (y >= 80 && y < 1200) lines.push(line(text, y));
+  });
+  return lines;
+}
+
+function texts(result) {
+  return result.uniqueLines.map(item => item.text);
+}
+
+test("锚点主线：连续三帧正常滚动拼出全文，不丢不重、顺序正确", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), screenAt(400), screenAt(800)));
+
+  assert.deepEqual(texts(result), DOC);
+  assert.deepEqual(result.shifts.map(shift => shift.shift), [400, 400]);
+  assert.deepEqual(result.anchorWarnings, []);
+});
+
+test("完全重叠（用户停住没滚）：位移为 0 且可靠，同一屏只输出一次", () => {
+  const result = analyzeAnchorFrames(
+    framesOf(screenAt(0), screenAt(0), screenAt(400), screenAt(800)),
+  );
+
+  assert.equal(result.shifts[0].shift, 0);
+  assert.ok(result.shifts[0].total >= ANCHOR_CONFIG.minAnchor);
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.deepEqual(texts(result), DOC);
+});
+
+test("往回滚（后一帧比前一帧靠上）：负位移照样定位，内容不重复、顺序不乱", () => {
+  const result = analyzeAnchorFrames(
+    framesOf(screenAt(0), screenAt(500), screenAt(300), screenAt(800)),
+  );
+
+  assert.deepEqual(result.shifts.map(shift => shift.shift), [500, -200, 500]);
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.deepEqual(texts(result), DOC);
+});
+
+test("只重叠一行：单个锚点不可采信，必须带告警，而且重叠行不会被当成可靠去重", () => {
+  const frames = framesOf(
+    [line("第一句话说得很长很长", 100), line("第二句话说得很长很长", 215), line("第三句话说得很长很长", 337)],
+    [line("第三句话说得很长很长", 124), line("第四句话说得很长很长", 251), line("第五句话说得很长很长", 368)],
+    [line("第五句话说得很长很长", 146), line("第六句话说得很长很长", 273), line("第七句话说得很长很长", 391)],
+  );
+  const result = analyzeAnchorFrames(frames);
+
+  assert.equal(result.fixedBands.size, 0);
+  assert.equal(result.anchorWarnings.length, 2);
+  for (const warning of result.anchorWarnings) {
+    assert.match(warning.reasons.join(""), /精确锚点仅 1 个/);
+  }
+  // 位移取自那一个锚点（213 / 222），所以顺序是对的；
+  // 但路径不可靠时不做跨帧去重，那一行会出现两次（拼重），只靠告警提醒用户。
+  assert.deepEqual(result.shifts.map(shift => shift.shift), [213, 222]);
+  assert.deepEqual(texts(result), [
+    "第一句话说得很长很长",
+    "第二句话说得很长很长",
+    "第三句话说得很长很长",
+    "第三句话说得很长很长",
+    "第四句话说得很长很长",
+    "第五句话说得很长很长",
+    "第五句话说得很长很长",
+    "第六句话说得很长很长",
+    "第七句话说得很长很长",
+  ]);
+});
+
+test("零重叠且文本互不相似：位移按 0 处理但明确告警「无共同文本」", () => {
+  const frames = framesOf(
+    [line("今天下午三点开会讨论", 100), line("记得带上上周的报表", 213), line("会议室在八楼东侧", 330)],
+    [line("晚上一起去吃火锅吧", 140), line("我订了七点的位子", 252), line("不见不散啊朋友们", 371)],
+  );
+  const result = analyzeAnchorFrames(frames);
+
+  assert.equal(result.shifts[0].shift, 0);
+  assert.equal(result.shifts[0].total, 0);
+  assert.deepEqual(result.anchorWarnings.map(warning => warning.reasons), [
+    ["无共同文本（锚点 0，明确无重叠）"],
+  ]);
+});
+
+test("连续三条一模一样的短消息「好的」：既不合并也不重复", () => {
+  const screen = [
+    line("我们明天几点出发呢", 100),
+    line("好的", 200, 40, 60),
+    line("好的", 260, 40, 60),
+    line("好的", 320, 40, 60),
+    line("那就八点在门口见吧", 400),
+    line("记得带上雨伞和水壶", 500),
+  ];
+  const scrolled = screen.map(item => ({ ...item, y: item.y - 50 }));
+  const result = analyzeAnchorFrames(framesOf(screen, scrolled));
+
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.deepEqual(texts(result), [
+    "我们明天几点出发呢",
+    "好的",
+    "好的",
+    "好的",
+    "那就八点在门口见吧",
+    "记得带上雨伞和水壶",
+  ]);
+});
+
+test("连续三条一模一样的长消息：不当锚点（不唯一），也不被跨帧去重合并成一条", () => {
+  const screen = [
+    line("收到收到我马上处理", 100),
+    line("收到收到我马上处理", 180),
+    line("收到收到我马上处理", 260),
+    line("这是另外一条消息甲", 340),
+    line("这是另外一条消息乙", 420),
+    line("这是另外一条消息丙", 500),
+  ];
+  const scrolled = screen.map(item => ({ ...item, y: item.y - 60 }));
+  const result = analyzeAnchorFrames(framesOf(screen, scrolled));
+
+  // 只有三条不重复的消息能做锚点。
+  assert.equal(result.shifts[0].exactTotal, 3);
+  assert.equal(result.shifts[0].shift, 60);
+  assert.deepEqual(texts(result), [
+    "收到收到我马上处理",
+    "收到收到我马上处理",
+    "收到收到我马上处理",
+    "这是另外一条消息甲",
+    "这是另外一条消息乙",
+    "这是另外一条消息丙",
+  ]);
+});
+
+test("重叠区一字识别不一致（已/己）：长行靠模糊锚点认出同一行，位移不被带偏", () => {
+  const previous = [
+    line("我已经到了你家楼下门口", 100),
+    line("你先上来坐一下喝杯茶", 220),
+    line("门没有锁直接推开就行", 340),
+    line("顺便帮我带一包烟上来", 460),
+  ];
+  const current = [
+    line("我己经到了你家楼下门口", 40),
+    line("你先上来坐一下喝杯茶", 160),
+    line("门没有锁直接推开就行", 280),
+    line("顺便帮我带一包烟上来", 400),
+  ];
+  const estimate = estimateShift(previous, current, new Set());
+
+  assert.equal(estimate.shift, 60);
+  assert.equal(estimate.exactTotal, 3);
+  assert.equal(estimate.fuzzyAccepted, 1);
+  assert.equal(estimate.votes, 4);
+});
+
+test("短行（7 字）一字不一致达不到模糊阈值，但有精确锚点时仍按位置去重成一行", () => {
+  const frames = framesOf(
+    [line("我已经到楼下了", 100), line("你先上来坐一下", 200), line("门没有锁的哦", 300), line("顺便带包烟来", 400)],
+    [line("我己经到楼下了", 40), line("你先上来坐一下", 140), line("门没有锁的哦", 240), line("顺便带包烟来", 340)],
+  );
+  const result = analyzeAnchorFrames(frames);
+
+  assert.equal(result.shifts[0].fuzzyCandidates, 0);
+  assert.equal(result.shifts[0].shift, 60);
+  assert.deepEqual(texts(result), ["我已经到楼下了", "你先上来坐一下", "门没有锁的哦", "顺便带包烟来"]);
+});
+
+test("整屏刷同一句话：找不到唯一锚点时不锚到错误位置，而是告警", () => {
+  const flood = top => Array.from(
+    { length: 8 },
+    (_, index) => line("哈哈哈哈哈哈哈哈", top + index * 80),
+  );
+  const result = analyzeAnchorFrames(framesOf(flood(100), flood(60)));
+
+  assert.equal(result.shifts[0].shift, 0);
+  assert.equal(result.shifts[0].total, 0);
+  assert.equal(result.anchorWarnings.length, 1);
+  // 位移按 0 处理、又不做跨帧去重，所以 8 行变 16 行（拼重）；靠上面的告警让用户改走拼接重试。
+  assert.equal(result.uniqueLines.length, 16);
+});
+
+test("刷屏中夹着三条唯一的行：靠唯一行定位，重复行不参与投票", () => {
+  const screen = top => [
+    ...Array.from({ length: 5 }, (_, index) => line("哈哈哈哈哈哈哈哈", top + index * 80)),
+    line("这一句是唯一的甲", top + 420),
+    line("这一句是唯一的乙", top + 510),
+    line("这一句是唯一的丙", top + 600),
+  ];
+  const estimate = estimateShift(screen(100), screen(60), new Set());
+
+  assert.equal(estimate.shift, 40);
+  assert.equal(estimate.exactTotal, 3);
+  assert.equal(estimate.votes, 3);
+});
+
+test("同一锚点文本在新帧出现多次（新刷屏滚进来）时，投票分散必须告警而不是悄悄采信", () => {
+  const previous = [line("刷屏刷屏刷屏刷屏", 1000)];
+  const current = [
+    line("刷屏刷屏刷屏刷屏", 600),
+    line("刷屏刷屏刷屏刷屏", 700),
+    line("刷屏刷屏刷屏刷屏", 800),
+    line("刷屏刷屏刷屏刷屏", 900),
+  ];
+  const result = analyzeAnchorFrames(framesOf(previous, current));
+
+  assert.equal(result.shifts[0].total, 4);
+  assert.equal(result.shifts[0].votes, 1);
+  assert.match(result.anchorWarnings[0].reasons.join(""), /位移投票分散/);
+});
+
+test("帧数少于 2 时明确报错，不静默返回空结果", () => {
+  assert.throws(() => analyzeAnchorFrames([]), /至少需要 2 帧/);
+  assert.throws(() => analyzeAnchorFrames(framesOf(screenAt(0))), /至少需要 2 帧/);
+});
+
+test("固定 UI 判定：5 帧里 4 帧同一 20px 带有字才算固定，3 帧不算", () => {
+  const withBand = count => Array.from({ length: 5 }, (_, index) => ({
+    lines: index < count ? [line("任意", 100 + index * 3)] : [],
+  }));
+
+  assert.equal(findFixedBands(withBand(4)).has(5), true);
+  assert.equal(findFixedBands(withBand(3)).has(5), false);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug A：中间夹一帧 OCR 全空，链不会跨过它，后面的帧按位移 0 叠在前面（顺序错 + 拼重）
+// ---------------------------------------------------------------------------
+
+function emptyMiddleFrames() {
+  return framesOf(screenAt(0), [], screenAt(800));
+}
+
+test(
+  "中间一帧识别全空时，应跳过它、用前后两帧互相定位，输出与原文一致",
+  { todo: "疑似 bug A：placeFrames 对空帧算出位移 0，链断在空帧上" },
+  () => {
+    const result = analyzeAnchorFrames(emptyMiddleFrames());
+    assert.deepEqual(texts(result), DOC);
+  },
+);
+
+test("钉住疑似 bug A：空帧两侧位移都记 0，第三帧叠回第一帧位置，交错且重复", () => {
+  const result = analyzeAnchorFrames(emptyMiddleFrames());
+
+  // 两对都退化成位移 0 + 「无共同文本」告警（告警措辞是「明确无重叠」，其实是空帧）。
+  assert.deepEqual(result.shifts.map(shift => [shift.shift, shift.total]), [[0, 0], [0, 0]]);
+  assert.equal(result.cumulativeShift, 0);
+  assert.deepEqual(
+    result.anchorWarnings.map(warning => warning.reasons.join("")),
+    ["无共同文本（锚点 0，明确无重叠）", "无共同文本（锚点 0，明确无重叠）"],
+  );
+  // 前 6 行：00 与 15 交错出现（顺序错）。
+  assert.deepEqual(texts(result).slice(0, 6), [
+    "第00条消息内容足够长",
+    "第15条消息内容足够长",
+    "第01条消息内容足够长",
+    "第16条消息内容足够长",
+    "第02条消息内容足够长",
+    "第17条消息内容足够长",
+  ]);
+  // 第 15~19 条在两帧里都看得到，各出现两次（拼重）；总行数 35 而不是 30。
+  assert.equal(result.uniqueLines.length, 35);
+  assert.equal(texts(result).filter(text => text === "第15条消息内容足够长").length, 2);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug B：两帧零重叠，但行是「同模板只差一个字」时，模糊锚点独立救援出一个假位移，
+// 没有任何告警，第二帧的行被当成同一位置的重影去重掉（拼丢，静默）
+// ---------------------------------------------------------------------------
+
+function templatedZeroOverlapFrames() {
+  return framesOf(
+    [
+      line("用户甲回复了你的评论一", 100),
+      line("用户乙回复了你的评论二", 210),
+      line("用户丙回复了你的评论三", 320),
+    ],
+    [
+      line("用户丁回复了你的评论一", 130),
+      line("用户戊回复了你的评论二", 240),
+      line("用户己回复了你的评论三", 350),
+    ],
+  );
+}
+
+test(
+  "零重叠的两帧即使文本很像，也应告警且六行全部保留",
+  { todo: "疑似 bug B：fuzzy-only 救援在零重叠时接受了模板化文本的假锚点" },
+  () => {
+    const result = analyzeAnchorFrames(templatedZeroOverlapFrames());
+    assert.ok(result.anchorWarnings.length > 0);
+    assert.equal(result.uniqueLines.length, 6);
+  },
+);
+
+test("钉住疑似 bug B：模糊救援给出 -30 的假位移、零告警，第二帧三行被去重吞掉", () => {
+  const result = analyzeAnchorFrames(templatedZeroOverlapFrames());
+  const [shift] = result.shifts;
+
+  assert.equal(shift.exactTotal, 0);
+  assert.equal(shift.fuzzyRescue, true);
+  assert.equal(shift.fuzzyAccepted, 3);
+  assert.equal(shift.shift, -30);
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.equal(result.dedupeStats.candidateGroups, 3);
+  assert.deepEqual(texts(result), [
+    "用户甲回复了你的评论一",
+    "用户乙回复了你的评论二",
+    "用户丙回复了你的评论三",
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug C：帧数很少时（2 帧最容易），不同的两行碰巧落在同一个 20px 带，
+// 这条带被判成固定 UI，两帧里落在这条带上的内容行一起被删（拼丢，无告警）
+// ---------------------------------------------------------------------------
+
+function twoFramesSharingOneBand() {
+  const names = ["甲", "乙", "丙", "丁", "戊", "己"];
+  const say = (index, y) => line(`第${names[index]}条消息的内容足够长`, y);
+  const ys = [100, 200, 260, 330, 400];
+  return framesOf(
+    ys.map((y, index) => say(index, y)),
+    // 往上滚 100px：乙移到 y=100，正好是甲原来所在的带；末尾滚进来一条己。
+    [...ys.slice(1).map((y, index) => say(index + 1, y - 100)), say(5, 370)],
+  );
+}
+
+test(
+  "两帧录屏里不同内容碰巧落在同一高度，不应被当成固定 UI 删掉",
+  { todo: "疑似 bug C：findFixedBands 只看「这条带有没有字」，不看是不是同一行" },
+  () => {
+    const result = analyzeAnchorFrames(twoFramesSharingOneBand());
+    assert.equal(result.uniqueLines[0].text, "第甲条消息的内容足够长");
+    assert.equal(result.uniqueLines.length, 6);
+  },
+);
+
+test("钉住疑似 bug C：y=100 的带被判成固定 UI，第一条「甲」被静默删除", () => {
+  const result = analyzeAnchorFrames(twoFramesSharingOneBand());
+
+  assert.deepEqual([...result.fixedBands], [5]);
+  assert.equal(result.shifts[0].shift, 100);
+  assert.deepEqual(result.anchorWarnings, []);
+  assert.deepEqual(texts(result), [
+    "第乙条消息的内容足够长",
+    "第丙条消息的内容足够长",
+    "第丁条消息的内容足够长",
+    "第戊条消息的内容足够长",
+    "第己条消息的内容足够长",
+  ]);
+});
+
+// ---------------------------------------------------------------------------
+// 疑似 bug D（与 postprocess 同一个正则）：微信里一条正文恰好是时间（「7:30」）的消息被当成时间戳丢掉
+// ---------------------------------------------------------------------------
+
+function wechatLinesWithTimeReply() {
+  const at = (text, x, y, w) => ({ text, x, y, w, h: 30, gy: y, frameIndex: 0 });
+  return [
+    at("几点在门口见呢", 40, 100, 300),
+    at("7:30", 40, 200, 80),
+    at("好的那就这样", 40, 300, 250),
+    at("我先出门了啊", 600, 400, 200),
+  ];
+}
+
+test(
+  "左右对齐的气泡里正文是「7:30」时应作为一条消息保留",
+  { todo: "疑似 bug D：WECHAT_TIME 不看位置，气泡里的时间回复被当成系统时间戳" },
+  () => {
+    const prepared = prepareWechatMessages(wechatLinesWithTimeReply());
+    assert.ok(prepared.groups.some(group => group.text.includes("7:30")));
+  },
+);
+
+test("钉住疑似 bug D（锚点路径）：左对齐的「7:30」气泡被跳过，不进任何气泡组", () => {
+  const prepared = prepareWechatMessages(wechatLinesWithTimeReply());
+
+  assert.equal(prepared.peaks.left, 40);
+  assert.deepEqual(prepared.groups.map(group => group.text), [
+    "几点在门口见呢",
+    "好的那就这样",
+    "我先出门了啊",
+  ]);
+});
+
+test("锚点路径纯文本输出：空输入与单行输入不报错", () => {
+  assert.equal(renderPlain([]), "");
+  assert.equal(renderPlain([{ text: "只有一行", x: 0, gy: 0 }]), "只有一行");
+});
