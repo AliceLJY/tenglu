@@ -289,9 +289,72 @@ test("连续两帧只有极短碎字也算没内容，一并跳过", () => {
   const noise = [line("嗯", 300), line("1/2", 600)];
   const result = analyzeAnchorFrames(framesOf(screenAt(0), noise, noise, screenAt(700)));
 
-  assert.deepEqual(texts(result), DOC);
+  // 第二轮 3 起跳过帧里的短文字按估计位置留下（宁可多不可少），正文顺序不变。
+  assert.deepEqual(texts(result).filter(text => DOC.includes(text)), DOC);
+  assert.deepEqual(texts(result).filter(text => !DOC.includes(text)), ["嗯", "嗯", "1/2", "1/2"]);
   assert.equal(result.cumulativeShift, 700);
   assert.match(result.anchorWarnings[0].reasons.join(""), /中间有 2 帧没识别到内容/);
+});
+
+// ---------------------------------------------------------------------------
+// 第二轮 3：被跳过的空帧或碎字帧里，它自己带的短消息（「好的」「嗯嗯」）不能整帧丢掉。
+// 前后互算可信时按位移中点（多帧等分）放；放不准（开头、末尾、互算不可信）就放在跳过处并写明位置是估的。
+// ---------------------------------------------------------------------------
+
+function short(text, y) {
+  return line(text, y, 40, 80);
+}
+
+test("中间跳过的一帧里的短消息按前后两帧位移的中点放入，并在告警里说明", () => {
+  // 前后两帧互算位移 800，中点 400：局部 y=500 的「好的」落到全局 900，在第 14、15 条之间。
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), [short("好的", 500)], screenAt(800)));
+
+  const output = texts(result);
+  assert.deepEqual(output.filter(text => DOC.includes(text)), DOC);
+  assert.equal(output.indexOf("好的"), output.indexOf(DOC[14]) + 1);
+  assert.match(result.anchorWarnings[0].reasons.join(""), /1 行短文字按前后两帧位移的中点放入/);
+});
+
+test("开头跳过的帧里的短消息放在跳过处，告警写明这几行位置是估的", () => {
+  const result = analyzeAnchorFrames(framesOf([short("嗯嗯", 90)], screenAt(0), screenAt(400)));
+
+  assert.deepEqual(texts(result), ["嗯嗯", ...DOC.slice(0, 28)]);
+  assert.match(result.anchorWarnings[0].reasons.join(""), /开头有 1 帧/);
+  assert.match(result.anchorWarnings[0].reasons.join(""), /这 1 行位置是估的/);
+});
+
+test("末尾跳过的帧里的短消息也留下，位置按最后一帧估", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), screenAt(400), [short("好的", 1190)]));
+
+  assert.equal(texts(result).at(-1), "好的");
+  assert.match(result.anchorWarnings[0].reasons.join(""), /末尾有 1 帧.*这 1 行位置是估的/);
+});
+
+test("跨过空帧的互算不可信时，短消息放在跳过处并写明位置是估的", () => {
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), [short("好的", 500)], screenAt(1300)));
+
+  assert.ok(texts(result).includes("好的"));
+  assert.match(result.anchorWarnings[0].reasons.join(""), /这 1 行位置是估的/);
+});
+
+test("跳过帧里的短消息和前后帧已有的同一条消息重合时只出现一次", () => {
+  // 「好的」在全局 900：第一帧局部 900、最后一帧局部 100 都看得到，中间那帧只识别出它。
+  const result = analyzeAnchorFrames(framesOf(
+    [...screenAt(0), short("好的", 900)],
+    [short("好的", 500)],
+    [...screenAt(800), short("好的", 100)],
+  ));
+
+  assert.equal(texts(result).filter(text => text === "好的").length, 1);
+  assert.deepEqual(texts(result).filter(text => DOC.includes(text)), DOC);
+});
+
+test("估计位置放入的短消息不会因为框碰巧重叠被别的正文行吞掉", () => {
+  // 和正文同宽的框：估出的位置正好压在第 08 条上，也必须留下。
+  const result = analyzeAnchorFrames(framesOf(screenAt(0), [line("嗯", 133)], screenAt(800)));
+
+  assert.ok(texts(result).includes("嗯"));
+  assert.deepEqual(texts(result).filter(text => DOC.includes(text)), DOC);
 });
 
 test("开头或末尾的空帧也跳过并告警，正文不受影响", () => {

@@ -309,10 +309,14 @@ function skippedFrameWarnings(shifts) {
     const names = edge === "leading"
       ? `${entries[0].shift.from}…${entries.at(-1).shift.from}`
       : `${entries[0].shift.to}…${entries.at(-1).shift.to}`;
+    const estimatedLines = entries.reduce((sum, { shift }) => sum + (shift.estimatedLines ?? 0), 0);
     warnings.push({
       pair: names,
       index: entries[0].index,
-      reasons: [`${where}有 ${count} 帧没识别到内容（空白或只有极短文字），已跳过`],
+      reasons: [
+        `${where}有 ${count} 帧没识别到内容（空白或只有极短文字），已跳过` +
+        (estimatedLines ? `；这几帧里的 ${estimatedLines} 行短文字已放在跳过处，这 ${estimatedLines} 行位置是估的` : ""),
+      ],
       skipped: count,
     });
   }
@@ -347,9 +351,16 @@ function checkAnchors(shifts) {
       );
     }
     if (shift.skippedBefore) {
+      const lines = shift.skippedLines ?? 0;
       reasons.unshift(
         `中间有 ${shift.skippedBefore} 帧没识别到内容（空白或只有极短文字），已跳过，` +
-        "前后两帧直接互算位移",
+        "前后两帧直接互算位移" +
+        (!lines
+          ? ""
+          : shift.skippedLinesPlacement === "interpolated"
+            ? `；这几帧里的 ${lines} 行短文字按前后两帧位移` +
+              `${shift.skippedBefore === 1 ? "的中点" : "等分"}放入`
+            : `；这几帧里的 ${lines} 行短文字已放在跳过处，这 ${lines} 行位置是估的`),
       );
     }
     return reasons.length
@@ -399,27 +410,67 @@ function skippedShiftEntry(frames, index, cumulativeShift, extra) {
   };
 }
 
+function isReliableEstimate(estimate) {
+  return estimate.total >= ANCHOR_CONFIG.minAnchor &&
+    estimate.votes / (estimate.total || 1) >= ANCHOR_CONFIG.minVote;
+}
+
+/**
+ * 被跳过的帧自己带的短文字（「好的」「嗯嗯」这类，不在疑似固定带里），按估计的位置放进长图。
+ * 誊录宁可多不可少：修 A 之前这些行是留下的。同一位置附近已经放过同样文字的就不再放，
+ * 免得同一条短消息在停着的几帧里重复出现。返回实际放进去的行数。
+ */
+function placeEstimatedLines(placed, frame, gyShift, fixedBands) {
+  let kept = 0;
+  for (const line of frame.lines) {
+    const key = normalizeText(line.text);
+    if (!key || fixedBands.has(bandForY(line.y))) continue;
+    const gy = line.y + gyShift;
+    if (placed.some(other =>
+      normalizeText(other.text) === key &&
+      Math.abs(other.gy - gy) <= ANCHOR_CONFIG.dedupWindow
+    )) continue;
+    placed.push({ ...line, gy, estimatedPosition: true });
+    kept += 1;
+  }
+  return kept;
+}
+
 function placeFrames(frames, fixedBands, options = {}) {
   // shifts 与相邻帧一一对应（shifts[k] 是第 k 帧→第 k+1 帧），去重按 frameIndex 切片取路径。
   // 没有可定位内容的帧不记成位移 0 参与拼接：跳过它，让它前后两帧直接互算。
   // 跳过的那几对记 skippedEmpty，并抄写跨过它们那一次互算的票数，保证路径可信度一致。
+  // 跳过的帧里自己带的短文字照样放进长图：前后互算可信时按位移比例（一帧就是中点）插值，
+  // 不可信或在开头、末尾、全部跳过时放在跳过处，并记 estimatedLines 供告警写明「位置是估的」。
   const shifts = Array(Math.max(frames.length - 1, 0)).fill(null);
   const anchorable = frames.map(frame => hasAnchorableContent(frame, fixedBands));
   const first = anchorable.indexOf(true);
   if (first < 0) {
+    const placed = [];
+    let estimatedLines = 0;
+    for (const frame of frames) {
+      estimatedLines += placeEstimatedLines(placed, frame, 0, fixedBands);
+    }
     for (let index = 1; index < frames.length; index++) {
       shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "all" });
     }
-    return { cumulativeShift: 0, placed: [], shifts, skippedFrameCount: frames.length };
-  }
-  for (let index = 1; index <= first; index++) {
-    shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "leading" });
+    if (shifts.length) shifts[0].estimatedLines = estimatedLines;
+    return { cumulativeShift: 0, placed, shifts, skippedFrameCount: frames.length };
   }
 
   let cumulativeShift = 0;
   let reference = first;
   let skippedFrameCount = first;
   const placed = frames[first].lines.map(line => ({ ...line, gy: line.y }));
+  let leadingLines = 0;
+  for (let index = 0; index < first; index++) {
+    leadingLines += placeEstimatedLines(placed, frames[index], 0, fixedBands);
+  }
+  for (let index = 1; index <= first; index++) {
+    shifts[index - 1] = skippedShiftEntry(frames, index, 0, { edge: "leading" });
+  }
+  if (first > 0) shifts[0].estimatedLines = leadingLines;
+
   for (let index = first + 1; index < frames.length; index++) {
     if (!anchorable[index]) {
       skippedFrameCount += 1;
@@ -432,11 +483,19 @@ function placeFrames(frames, fixedBands, options = {}) {
       options,
     );
     const skippedBetween = index - reference - 1;
+    const interpolate = isReliableEstimate(estimate);
+    let skippedLines = 0;
     for (let skipped = reference + 1; skipped < index; skipped++) {
       shifts[skipped - 1] = skippedShiftEntry(frames, skipped, cumulativeShift, {
         votes: estimate.votes,
         total: estimate.total,
       });
+      const step = interpolate
+        ? Math.round(estimate.shift * (skipped - reference) / (index - reference))
+        : 0;
+      skippedLines += placeEstimatedLines(
+        placed, frames[skipped], cumulativeShift + step, fixedBands,
+      );
     }
     cumulativeShift += estimate.shift;
     shifts[index - 1] = {
@@ -445,7 +504,12 @@ function placeFrames(frames, fixedBands, options = {}) {
       ...estimate,
       cumulativeShift,
       ...(skippedBetween
-        ? { bridgeFrom: frames[reference].name, skippedBefore: skippedBetween }
+        ? {
+            bridgeFrom: frames[reference].name,
+            skippedBefore: skippedBetween,
+            skippedLines,
+            skippedLinesPlacement: interpolate ? "interpolated" : "at-skip",
+          }
         : {}),
     };
     for (const line of frames[index].lines) {
@@ -453,11 +517,14 @@ function placeFrames(frames, fixedBands, options = {}) {
     }
     reference = index;
   }
+  let trailingLines = 0;
   for (let index = reference + 1; index < frames.length; index++) {
     shifts[index - 1] = skippedShiftEntry(frames, index, cumulativeShift, {
       edge: "trailing",
     });
+    trailingLines += placeEstimatedLines(placed, frames[index], cumulativeShift, fixedBands);
   }
+  if (reference + 1 < frames.length) shifts[reference].estimatedLines = trailingLines;
   return { cumulativeShift, placed, shifts, skippedFrameCount };
 }
 
@@ -599,6 +666,10 @@ function dedupePlacedLineGroups(lines, shifts, options = {}) {
       if (previous.frameIndex === line.frameIndex ||
           !hasReliableShiftPath(previous, line, shifts)) continue;
       if (boxContainment(previous, line) < ANCHOR_CONFIG.sameBoxOverlap) continue;
+      // 跳过帧里按估计位置放进来的短文字：位置是猜的，只和完全相同的文字合并，
+      // 不让它因为框碰巧重叠就被别的行当成 OCR 变体吞掉。
+      if ((previous.estimatedPosition || line.estimatedPosition) &&
+          normalizeText(previous.text) !== normalizeText(line.text)) continue;
       const low = Math.min(previous.frameIndex, line.frameIndex);
       const high = Math.max(previous.frameIndex, line.frameIndex);
       for (let pathIndex = low; pathIndex < high; pathIndex++) {
