@@ -43,6 +43,7 @@ What comes out (illustrative):
 - Tested on three real scenarios: a WeChat one-on-one chat, a Xiaohongshu note with its comment section, and a WeChat group chat. Other messengers, dark mode and recordings longer than about 45 seconds are untested — generic mode should work on any scrolling text, but "should" is not "was measured".
 - Portrait phones only. Foldables: fold it first.
 - It transcribes, it doesn't interpret: no summaries, no guessing who replied to whom, no like counts. Sticker and emoji-only messages can't be read by OCR and are not in the output.
+- WeChat mode recognises a timestamp only by how it looks (the stitching engine checks for a grey background, the text-anchor engine checks that it is centred), not by text that looks like a time, so a message whose whole text is "7:30" is kept. The cost: if you've set a custom white chat background, a real timestamp may stay in the output as a line from the other person.
 - Generic mode keeps everything the screen shows: in the demo above, the status-bar clock and the note author's name from the fixed header leaked into the transcript, so expect to delete a few lines by hand.
 - On the real conversation used for acceptance, every recognisable message got the right speaker in the right order; the errors were a handful of wrong characters. The exact numbers, and how they were measured, are in [Measured accuracy](#measured-accuracy) below.
 

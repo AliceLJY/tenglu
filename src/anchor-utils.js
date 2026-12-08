@@ -14,8 +14,6 @@ const ANCHOR_CONFIG = Object.freeze({
   dedupeVariantSimilarity: 0.8,
 });
 
-const WECHAT_TIME = /^(昨天\s*)?\d{1,2}[:：]\d{2}$/;
-
 function normalizeText(text) {
   return text.replace(/[\s，。、,.…"']/g, "");
 }
@@ -733,7 +731,8 @@ function prepareWechatMessages(lines) {
 
   const groups = [];
   for (const line of lines) {
-    if (WECHAT_TIME.test(line.text.trim())) continue;
+    // 时间戳、撤回提示这类系统行居中显示，靠「既不左对齐也不右对齐」去掉；
+    // 不按词面猜时间：左右对齐的气泡里正文恰好是「7:30」也是一条消息。
     if (!leftHit(line) && !rightHit(line)) continue;
     let current = null;
     let bestDy = Infinity;

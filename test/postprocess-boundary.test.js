@@ -144,7 +144,7 @@ test("微信模式：气泡内续行在阈值内合并，排序按 y 而不是�
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug D（与锚点路径同一个正则）：白底 / 绿底气泡里的正文恰好是时间，被当成时间戳删除
+// bug D：时间戳只按灰底判断，不按词面猜；白底 / 绿底气泡里正文恰好是时间的消息要保留
 // ---------------------------------------------------------------------------
 
 function timeReplyLines() {
@@ -155,23 +155,24 @@ function timeReplyLines() {
   ];
 }
 
-test(
-  "白底气泡里的「7:30」是对方的回复，应输出",
-  { todo: "疑似 bug D：WECHAT_TIME 过滤在底色判断之后仍对白/绿气泡生效" },
-  () => {
-    assert.equal(
-      formatWechatMarkdown(timeReplyLines()),
-      "[我] 几点在门口见？\n[对方] 7:30\n[我] 好",
-    );
-  },
-);
-
-test("钉住疑似 bug D（拼接路径）：白底的「7:30」被删，输出里只剩我方两条", () => {
-  assert.equal(formatWechatMarkdown(timeReplyLines()), "[我] 几点在门口见？\n[我] 好");
-  // 删掉它的是时间正则，不是底色：同样位置换成「七点半」就会保留。
+test("白底气泡里的「7:30」是对方的回复，应输出", () => {
   assert.equal(
-    formatWechatMarkdown([...timeReplyLines().slice(0, 1), ocr("七点半", 40, 200, WHITE), ocr("好", 600, 300, GREEN)]),
-    "[我] 几点在门口见？\n[对方] 七点半\n[我] 好",
+    formatWechatMarkdown(timeReplyLines()),
+    "[我] 几点在门口见？\n[对方] 7:30\n[我] 好",
+  );
+});
+
+test("绿底气泡里的「昨天 9:15」是我方的消息，应输出", () => {
+  assert.equal(
+    formatWechatMarkdown([ocr("昨天 9:15", 600, 100, GREEN), ocr("记得吗", 600, 200, GREEN)]),
+    "[我] 昨天 9:15\n[我] 记得吗",
+  );
+});
+
+test("灰底的真时间戳仍然去掉", () => {
+  assert.equal(
+    formatWechatMarkdown([ocr("7:30", 300, 50, [220, 220, 220]), ...timeReplyLines()]),
+    "[我] 几点在门口见？\n[对方] 7:30\n[我] 好",
   );
 });
 

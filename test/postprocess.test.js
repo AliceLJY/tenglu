@@ -67,8 +67,11 @@ test("WeChat drops system lines and merges same bubble inside strict bounds", ()
     { text: "对方", x: 30, y: 200, rgb: [250, 250, 250] },
   ]);
 
+  // 现状记录（bug D 修复后预期变化）：拼接路径不再按词面猜时间戳，只看底色。
+  // 白底的「昨天 12:34」会作为对方的一行留下——这就是 README 已知局限里那一条。
   assert.deepEqual(messages.map(({ side, text }) => ({ side, text })), [
     { side: "self", text: "第一行" },
+    { side: "other", text: "昨天 12:34" },
     { side: "other", text: "对方" },
   ]);
 });

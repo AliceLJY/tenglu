@@ -5,7 +5,6 @@ const SPATIAL_X = 40;
 const PLAIN_ROW_Y = 18;
 const WECHAT_BUBBLE_Y = 62;
 const WECHAT_BUBBLE_X = 60;
-const WECHAT_TIME = /^(昨天\s*)?\d{1,2}[:：]\d{2}$/;
 
 function normalizeLine(line) {
   if (!line || typeof line.text !== "string") return null;
@@ -99,7 +98,9 @@ function groupWechatMessages(lines) {
     .map(normalizeLine)
     .filter(Boolean)
     .map(line => ({ ...line, side: classifyBubbleColor(line.rgb) }))
-    .filter(line => line.side !== "system" && !WECHAT_TIME.test(line.text))
+    // 时间戳只按底色判断（灰底 → system），不按词面猜：气泡里一条正文恰好是「7:30」
+    // 也是消息。代价是自定义白色聊天背景下，真时间戳可能被当成对方的一行留下（README 已知局限）。
+    .filter(line => line.side !== "system")
     .sort((a, b) => a.y - b.y || a.x - b.x);
 
   const messages = [];

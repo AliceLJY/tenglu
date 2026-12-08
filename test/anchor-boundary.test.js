@@ -387,7 +387,7 @@ test("钉住疑似 bug C：y=100 的带被判成固定 UI，第一条「甲」�
 });
 
 // ---------------------------------------------------------------------------
-// 疑似 bug D（与 postprocess 同一个正则）：微信里一条正文恰好是时间（「7:30」）的消息被当成时间戳丢掉
+// bug D：时间戳只按居中位置判断，不按词面猜；左右对齐的气泡里正文是「7:30」要保留
 // ---------------------------------------------------------------------------
 
 function wechatLinesWithTimeReply() {
@@ -400,24 +400,20 @@ function wechatLinesWithTimeReply() {
   ];
 }
 
-test(
-  "左右对齐的气泡里正文是「7:30」时应作为一条消息保留",
-  { todo: "疑似 bug D：WECHAT_TIME 不看位置，气泡里的时间回复被当成系统时间戳" },
-  () => {
-    const prepared = prepareWechatMessages(wechatLinesWithTimeReply());
-    assert.ok(prepared.groups.some(group => group.text.includes("7:30")));
-  },
-);
-
-test("钉住疑似 bug D（锚点路径）：左对齐的「7:30」气泡被跳过，不进任何气泡组", () => {
+test("左右对齐的气泡里正文是「7:30」时应作为一条消息保留", () => {
   const prepared = prepareWechatMessages(wechatLinesWithTimeReply());
+  assert.ok(prepared.groups.some(group => group.text === "7:30"));
+});
 
-  assert.equal(prepared.peaks.left, 40);
-  assert.deepEqual(prepared.groups.map(group => group.text), [
-    "几点在门口见呢",
-    "好的那就这样",
-    "我先出门了啊",
+test("居中的时间戳仍然去掉（既不左对齐也不右对齐）", () => {
+  const at = (text, x, y, w) => ({ text, x, y, w, h: 30, gy: y, frameIndex: 0 });
+  const prepared = prepareWechatMessages([
+    at("昨天 12:34", 310, 50, 100),
+    ...wechatLinesWithTimeReply(),
+    at("马上到", 680, 500, 120),
   ]);
+  assert.ok(!prepared.groups.some(group => group.text.includes("12:34")));
+  assert.ok(prepared.groups.some(group => group.text === "7:30"));
 });
 
 test("锚点路径纯文本输出：空输入与单行输入不报错", () => {
