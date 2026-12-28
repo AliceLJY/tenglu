@@ -23,7 +23,7 @@ npm run lint
 - `npm ci` 装完会自动跑 `scripts/patch-mlkit-confidence.mjs`，给 `node_modules` 里的 ML Kit 打补丁。它只认 2.0.0 版，升级这个依赖要连补丁一起改。
 - `npm test` 和 `npm run doc:check` 不装依赖也能跑，`npm run lint` 必须先装。
 - `npm test` 里有 1 项 todo（疑似 bug B），是有意留着的，不算失败，见 `test/anchor-boundary.test.js`。
-- `npm run doc:check` 查文档里有没有留着已作废的说法，本文件也在检查范围内。仓库所在路径带空格或中文会直接报错；路径里含 `.git` 字样会跳过全部术语检查、照样显示通过。
+- `npm run doc:check` 查文档里有没有留着已作废的说法，本文件也在检查范围内。
 - `npm run lint` 只查 `App.js`、`src`、`test`，不查 `verify/` 和 `modules/`。
 
 ## 云端做不了的验证

@@ -37,12 +37,12 @@
 
 先把两段完整报告保存为 `/tmp/v030-wx-report.txt`、`/tmp/v030-xhs-report.txt`。
 
-微信验证完整报告、提取设备 Markdown，并与 M2-L3 做逐字节比较：
+微信验证完整报告、提取设备 Markdown，并与 M2-L3 做逐字节比较（`BASELINE_DIR` 先设成维护者存放真机基线的目录，基线不入仓）：
 
 ```bash
 cd ~/Projects/tenglu
 node verify/device-accept.mjs \
-  "$HOME/Desktop/个人机遇/面试项目/录屏还原-首次验证/真机基线/M2-L3-真机输出.md" \
+  "$BASELINE_DIR/M2-L3-真机输出.md" \
   /tmp/v030-wx-report.txt \
   --expect-mode wechat \
   --out /tmp/v030-wx.md

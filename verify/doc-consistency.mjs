@@ -12,10 +12,12 @@
  */
 import { readFileSync, readdirSync, statSync } from "fs";
 import { join, relative } from "path";
+import { fileURLToPath } from "url";
 import { createHash } from "crypto";
 
-const ROOT = new URL("..", import.meta.url).pathname;
-const EXTRA = [process.env.HOME + "/Desktop/个人机遇/面试项目/誊录"];
+const ROOT = fileURLToPath(new URL("..", import.meta.url));   // 不用 .pathname：路径带空格或中文时它是网址编码，读文件会报 ENOENT
+// 仓库外还想一起查的文档目录，由环境变量给，不写进公开仓。
+const EXTRA = process.env.TENGLU_EXTRA_DOCS ? [process.env.TENGLU_EXTRA_DOCS] : [];
 
 // term: 出现即需检查的字样；allow: 允许的行内语境；allowFile: 允许的封存文件
 const RULES = [
@@ -121,12 +123,14 @@ const RULES = [
   { term: "不去判断\"这是昵称", allow: null },
 ];
 
-const SKIP = /node_modules|\.git|package-lock|\/out\/|doc-consistency/;   // 跳过自身：规则定义行必然含这些字样
-function walk(dir, acc = []) {
+// 只对「相对被查目录」的路径匹配。拿绝对路径匹配时，仓库放在 x.github.io/ 下会把所有文件都跳过，还显示通过。
+// 跳过自身：规则定义行必然含这些字样
+const SKIP = /(^|\/)(node_modules|\.git|out)(\/|$)|package-lock|doc-consistency/;
+function walk(dir, acc = [], base = dir) {
   for (const f of readdirSync(dir)) {
     const p = join(dir, f);
-    if (SKIP.test(p)) continue;
-    if (statSync(p).isDirectory()) walk(p, acc);
+    if (SKIP.test(relative(base, p))) continue;
+    if (statSync(p).isDirectory()) walk(p, acc, base);
     else if (/\.(md|js|mjs)$/.test(p)) acc.push(p);
   }
   return acc;
